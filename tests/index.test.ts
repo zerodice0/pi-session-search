@@ -143,6 +143,7 @@ test("custom roots reported under a held lock are remembered by later writers", 
 	writeAt(path.join(dirs[0], "one.jsonl"), session("customone"));
 	writeAt(path.join(dirs[1], "two.jsonl"), session("customtwo"));
 	writeAt(path.join(dirs[0], "subagent-artifacts", "artifact.jsonl"), session("ignoredartifact"));
+	writeAt(path.join(dirs[0], "other", "nested.jsonl"), session("ignorednested"));
 	writeAt(path.join(dirs[1], "bad.jsonl"), [user("u1", null, "invalidcustom")]);
 	const lock = tryWriterLock(storeDir());
 	expect(lock).toBeDefined();

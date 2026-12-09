@@ -37,7 +37,7 @@ export interface SessionFile {
  * Every session file under `sessionsDir`: the sessions of each project folder and, deeper, the sessions
  * that subagents ran. The `subagent-artifacts` folders hold transcripts of those same runs in another format and are skipped.
  */
-export function listSessionFiles(sessionsDir: string): SessionFile[] {
+export function listSessionFiles(sessionsDir: string, recursive = true): SessionFile[] {
 	const out: SessionFile[] = [];
 	const walk = (dir: string) => {
 		let entries: fs.Dirent[];
@@ -49,7 +49,7 @@ export function listSessionFiles(sessionsDir: string): SessionFile[] {
 		for (const e of entries) {
 			const full = path.join(dir, e.name);
 			if (e.isDirectory()) {
-				if (e.name !== ARTIFACTS_DIR) walk(full);
+				if (recursive && e.name !== ARTIFACTS_DIR) walk(full);
 			} else if (e.isFile() && e.name.endsWith(".jsonl")) {
 				try {
 					const st = fs.statSync(full);
@@ -120,9 +120,11 @@ export async function indexSessions(store: StoreWriter, sessionsDir: string, opt
 	const now = opts.now ?? Date.now;
 	const settle = opts.settleMs ?? SETTLE_MS;
 	const throttle = new Throttle(opts.duty ?? 0.3);
-	const roots = [sessionsDir, ...teamSessionRoots(path.dirname(sessionsDir)), ...store.additionalSessionRoots()];
+	const builtIn = new Set([sessionsDir, ...teamSessionRoots(path.dirname(sessionsDir))]);
 	const files = new Map<string, SessionFile>();
-	for (const root of new Set(roots)) for (const f of listSessionFiles(root)) files.set(f.file, f);
+	for (const root of new Set([...builtIn, ...store.additionalSessionRoots()])) {
+		for (const f of listSessionFiles(root, builtIn.has(root))) files.set(f.file, f);
+	}
 	const all = [...files.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
 	const result: IndexResult = { files: all.length, parsed: 0, deferred: 0, added: 0 };
 	// Files that disappeared stay indexed: their chunks are still worth finding.
