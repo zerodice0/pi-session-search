@@ -135,7 +135,8 @@ export async function searchSessions(
 		let semantic: { doc: number; score: number }[] = [];
 		if (!reason && embedded) {
 			const have = store.modelInfo;
-			if (!have || !store.vectorCount) reason = "문서 벡터가 아직 없음 (백그라운드에서 만드는 중)";
+			if (!store.embeddableCount) reason = "임베딩할 조각이 없음";
+			else if (!have || !store.vectorCount) reason = "문서 벡터가 아직 없음 (백그라운드에서 만드는 중)";
 			else if (have.model !== embedded.info.model || have.dim !== embedded.info.dim || have.docFormat !== embedded.info.docFormat) reason = "저장된 벡터가 지금 서버의 모델과 다름";
 			else semantic = await store.semantic(embedded.vectors[0], CANDIDATES);
 		}
@@ -158,7 +159,7 @@ export async function searchSessions(
 		}
 
 		const mode = reason ? "단어 검색" : `의미 검색 + 단어 검색 (${embedded!.info.model})`;
-		const coverage = !reason && store.vectorCount < store.chunkCount ? ` · 의미 벡터 ${store.vectorCount}/${store.chunkCount}개` : "";
+		const coverage = !reason && store.vectorCount < store.embeddableCount ? ` · 의미 벡터 ${store.vectorCount}/${store.embeddableCount}개` : "";
 		const head = reason ? `${header(mode, store, picked.length)}\n(이유: ${reason})` : `${header(mode, store, picked.length, coverage)}`;
 		if (!picked.length) return { text: `${head}\n\n일치하는 항목이 없습니다.`, returned: 0, mode: reason ? "lexical" : "hybrid", reason };
 

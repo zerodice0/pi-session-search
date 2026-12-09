@@ -318,6 +318,7 @@ export class StoreReader {
 	private closed = false;
 	private meta: VectorMeta | undefined;
 	private chunks: number | undefined;
+	private embeddable: number | undefined;
 	private vectors: number | undefined;
 
 	constructor(store: Store, db?: DatabaseSync) {
@@ -327,6 +328,9 @@ export class StoreReader {
 
 	get chunkCount(): number {
 		return this.db ? (this.chunks ??= Number(this.db.prepare("SELECT count(*) AS n FROM chunks").get()!.n)) : 0;
+	}
+	get embeddableCount(): number {
+		return this.db ? (this.embeddable ??= Number(this.db.prepare("SELECT count(*) AS n FROM chunks WHERE embeddable = 1").get()!.n)) : 0;
 	}
 	get vectorCount(): number {
 		return this.db ? (this.vectors ??= Number(this.db.prepare("SELECT count(*) AS n FROM vectors").get()!.n)) : 0;

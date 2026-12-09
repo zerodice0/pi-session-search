@@ -59,6 +59,34 @@ test("meaning search finds a chunk that shares no word with the query, and the a
 	expect(first).toMatch(/의미 #1/);
 });
 
+test("vector coverage excludes tool-only pieces and disappears when embedding finishes", async () => {
+	const { api } = fakeApi();
+	writeSession(agent, "--proj--", "original.jsonl", conv("original", "Check the daemon", "The daemon is running."));
+	await build(api);
+	writeSession(agent, "--proj--", "tool.jsonl", [header(), user("tool-u", null, ""), toolResult("tool-r", "tool-u", "none", "bash", "daemon check")]);
+	writeSession(agent, "--proj--", "later.jsonl", conv("later", "Check the process", "The process is still running."));
+	await build();
+	const search = () => searchSessions({ query: "daemon" }, { embedding: api });
+	const partial = await search();
+	expect(partial.mode).toBe("hybrid");
+	expect(partial.text.split("\n")[0]).toContain("의미 벡터 1/2개");
+	expect(partial.text).toContain("tool.jsonl");
+	await build(api);
+	const complete = await search();
+	expect(complete.mode).toBe("hybrid");
+	expect(complete.text.split("\n")[0]).not.toContain("의미 벡터");
+});
+
+test("a tool-only index does not claim that document vectors are still being built", async () => {
+	const { api } = fakeApi();
+	writeSession(agent, "--proj--", "tool.jsonl", [header(), user("u", null, ""), toolResult("r", "u", "none", "bash", "daemon check")]);
+	await build(api);
+	const r = await searchSessions({ query: "daemon" }, { embedding: api });
+	expect(r.mode).toBe("lexical");
+	expect(r.reason).toBe("임베딩할 조각이 없음");
+	expect(r.text).toContain("tool.jsonl");
+});
+
 test("an exact string (port, file name, hash prefix) finds its chunk even when meaning search disagrees", async () => {
 	const { api } = fakeApi();
 	seed();
