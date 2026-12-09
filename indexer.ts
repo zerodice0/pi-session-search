@@ -9,7 +9,7 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import type { EmbeddingApi } from "./embedding-link.ts";
 import { indexInChild, type WorkerReport, workerLaunch } from "./index-client.ts";
-import { measureProcess } from "./pass-metrics.ts";
+import { measureProcess, type ProcessMetrics } from "./pass-metrics.ts";
 import { SessionParser } from "./extract.ts";
 import { ARTIFACTS_DIR, type FileState, sessionRootRequests, teamSessionRoots } from "./session-roots.ts";
 import { openForWrite, type StoreWriter, withIndexState } from "./store.ts";
@@ -242,6 +242,16 @@ export interface PassSummary {
 	error?: string;
 }
 
+function combineChildMetrics(prior?: ProcessMetrics, next?: ProcessMetrics): ProcessMetrics | undefined {
+	if (!prior || !next) return next ?? prior;
+	return {
+		rssStartBytes: prior.rssStartBytes,
+		rssEndBytes: next.rssEndBytes,
+		rssPeakBytes: Math.max(prior.rssPeakBytes, next.rssPeakBytes),
+		maxLoopDelayMs: Math.max(prior.maxLoopDelayMs, next.maxLoopDelayMs),
+	};
+}
+
 /** One locked pass. Cheap, read-only checks avoid spawning a worker for an unchanged index. */
 export async function runPass(dir: string, sessionsDir: string, opts: PassOptions & { rounds?: number; budgetMs?: number; childTimeoutMs?: number; childEntry?: string; skipIndex?: boolean; skipEmbedding?: boolean } = {}): Promise<PassSummary> {
 	const lock = tryWriterLock(dir);
@@ -260,42 +270,57 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 		await new Promise<void>((resolve) => setImmediate(resolve));
 		if (stop()) return summary;
 		const agentDir = opts.agentDir ?? path.dirname(sessionsDir);
-		const roots = opts.roots ?? [sessionsDir, ...teamSessionRoots(agentDir)];
-		const builtIn = new Set(roots);
-		const now = (opts.now ?? Date.now)();
-		const api = opts.skipEmbedding ? undefined : resolveEmbedding(opts.embedding);
-		const needsIndex = !opts.skipIndex && withIndexState(dir, (state) => {
-			for (const request of sessionRootRequests(dir)) if (!state?.failed("root", request)) return true;
-			for (const root of new Set([...roots, ...(state?.roots ?? [])])) {
-				if (listSessionFiles(root, builtIn.has(root)).some((f) => now - f.mtimeMs >= (opts.settleMs ?? SETTLE_MS) && !state?.indexed(f.file, f.size, f.mtimeMs) && !state?.failed("session", f))) return true;
+		const indexChanged = async (): Promise<boolean> => {
+			if (opts.skipIndex || stop()) return false;
+			const roots = opts.roots ?? [sessionsDir, ...teamSessionRoots(agentDir)];
+			const builtIn = new Set(roots);
+			const now = (opts.now ?? Date.now)();
+			const needsIndex = withIndexState(dir, (state) => {
+				for (const request of sessionRootRequests(dir)) if (!state?.failed("root", request)) return true;
+				for (const root of new Set([...roots, ...(state?.roots ?? [])])) {
+					if (listSessionFiles(root, builtIn.has(root)).some((f) => now - f.mtimeMs >= (opts.settleMs ?? SETTLE_MS) && !state?.indexed(f.file, f.size, f.mtimeMs) && !state?.failed("session", f))) return true;
+				}
+				return false;
+			});
+			if (!needsIndex) return false;
+			const launch = workerLaunch();
+			let idx: IndexResult | undefined;
+			if (launch) {
+				// Keep the pass lock but close the parent's SQLite writer before the worker opens its own.
+				store?.close();
+				store = undefined;
+				const controller = opts.stop ? new AbortController() : undefined;
+				const checkStop = controller && setInterval(() => { if (stop()) controller.abort(); }, 50);
+				try {
+					const signal = controller && opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller?.signal ?? opts.signal;
+					const child = await indexInChild(launch, { dir, agentDir, roots, owner: lock.owner, duty: opts.duty, settleMs: opts.settleMs, now: opts.now?.() }, { signal, timeoutMs: opts.childTimeoutMs, entry: opts.childEntry });
+					summary.child = { ...child, metrics: combineChildMetrics(summary.child?.metrics, child.metrics) };
+					idx = child.index;
+					if (child.reason && child.reason !== "stopped") summary.error = child.reason;
+				} finally { clearInterval(checkStop); }
+			} else {
+				store ??= openForWrite(dir);
+				idx = await indexSessions(store, sessionsDir, { ...opts, roots, stop });
 			}
-			return false;
-		});
-		const launch = needsIndex ? workerLaunch() : undefined;
-		if (launch) {
-			const controller = opts.stop ? new AbortController() : undefined;
-			const checkStop = controller && setInterval(() => { if (stop()) controller.abort(); }, 50);
-			try {
-				const signal = controller && opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller?.signal ?? opts.signal;
-				summary.child = await indexInChild(launch, { dir, agentDir, roots, owner: lock.owner, duty: opts.duty, settleMs: opts.settleMs, now: opts.now?.() }, { signal, timeoutMs: opts.childTimeoutMs, entry: opts.childEntry });
-			} finally { clearInterval(checkStop); }
-			summary.index = summary.child.index;
-			if (summary.child.reason && summary.child.reason !== "stopped") summary.error = summary.child.reason;
-		} else if (needsIndex) {
-			store = openForWrite(dir);
-			summary.index = await indexSessions(store, sessionsDir, { ...opts, roots, stop });
-		} else if (!api || !withIndexState(dir, (state) => {
-			if (!state || state.hasPendingVectors()) return !!state;
-			const have = state.modelInfo();
-			const status = have && api.status();
-			const info = status?.state === "ok" ? status.info : undefined;
-			return !!(have && info && (have.model !== info.model || have.dim !== info.dim || have.docFormat !== info.docFormat));
-		})) {
-			return summary;
+			if (idx) summary.index = { ...idx, parsed: (summary.index?.parsed ?? 0) + idx.parsed, added: (summary.index?.added ?? 0) + idx.added };
+			return true;
+		};
+		if (!await indexChanged()) {
+			const api = opts.skipEmbedding ? undefined : resolveEmbedding(opts.embedding);
+			if (!api || !withIndexState(dir, (state) => {
+				if (!state || state.hasPendingVectors()) return !!state;
+				const have = state.modelInfo();
+				const status = have && api.status();
+				const info = status?.state === "ok" ? status.info : undefined;
+				return !!(have && info && (have.model !== info.model || have.dim !== info.dim || have.docFormat !== info.docFormat));
+			})) return summary;
 		}
 		store ??= openForWrite(dir);
-		if (!summary.child?.reason && !opts.skipEmbedding) {
-			for (let round = 0; round < (opts.rounds ?? 1000) && !stop(); round++) {
+		if (!opts.skipEmbedding) {
+			for (let round = 0; round < (opts.rounds ?? 1000) && !stop() && !summary.child?.reason; round++) {
+				if (round > 0) await indexChanged();
+				store ??= openForWrite(dir);
+				if (stop() || summary.child?.reason) break;
 				const emb = await embedPending(store, { ...opts, stop, touch: () => { lock.touch(); opts.touch?.(); } });
 				summary.embed = { ...emb, embedded: (summary.embed?.embedded ?? 0) + emb.embedded };
 				if (emb.stopped || !emb.more) break;

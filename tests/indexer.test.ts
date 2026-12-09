@@ -393,3 +393,36 @@ test.skipIf(lacksPosixPermissions)("root requests that cannot be unlinked do not
 	expect((await runPass(dir, sessions, { duty: 1 })).child?.done).toBe(true);
 	expect(fs.readdirSync(inbox)).toEqual([]);
 });
+
+test("a settled session becomes word-searchable between embedding rounds of the same pass", async () => {
+	for (let i = 0; i < 3; i++) {
+		writeSession(agent, "project", `${i}.jsonl`, simple(`initial-${i}`, `backlog question ${i}`, `unique answer ${i}`));
+	}
+	const launches = path.join(agent, "launches");
+	const entry = path.join(agent, "worker.ts");
+	fs.writeFileSync(entry, `import { appendFileSync } from "node:fs";
+		import ${JSON.stringify(new URL("../index-worker.ts", import.meta.url).href)};
+		appendFileSync(${JSON.stringify(launches)}, ${JSON.stringify("started\n")});`);
+	const api = fakeApi().api;
+	const embed = api.embedDocuments;
+	let time = Date.now();
+	const clock = spyOn(Date, "now").mockImplementation(() => time);
+	let calls = 0;
+	let foundDuringEmbedding = false;
+	api.embedDocuments = (docs, opts) => {
+		if (++calls === 1) {
+			writeSession(agent, "project", "later.jsonl", simple("later", "find the calendula", "another answer"));
+			time += 60_001; // The first round reaches its budget with one original chunk left.
+		} else {
+			foundDuringEmbedding = read((r) => r.lexical(["calendula"], 5).length > 0);
+		}
+		return embed(docs, opts);
+	};
+	try {
+		const pass = await runPass(dir, sessions, { duty: 1, embedding: api, childEntry: entry });
+		expect(pass.error).toBeUndefined();
+		expect(foundDuringEmbedding).toBe(true);
+		expect(fs.readFileSync(launches, "utf8")).toBe("started\nstarted\n");
+		expect(readPasses(dir)).toMatchObject([{ files_processed: 4, chunks_added: 4, vectors_added: 4 }]);
+	} finally { clock.mockRestore(); }
+});
