@@ -373,6 +373,24 @@ test.skipIf(lacksPosixPermissions)("a chmod 000 session does not trigger another
 	expect(read((r) => r.chunkCount)).toBe(2);
 });
 
+test("a failures table without the failure time is replaced instead of stopping every pass", async () => {
+	writeSession(agent, "project", "a.jsonl", simple("a", "synthetic question", "synthetic reply"));
+	expect((await runPass(dir, sessions, { duty: 1 })).index?.added).toBe(1);
+	const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+	const db = new DatabaseSync(databaseFile(dir));
+	try {
+		db.exec(`DROP TABLE index_failures; CREATE TABLE index_failures (kind TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL, mtime_ms REAL NOT NULL, PRIMARY KEY (kind, file)) WITHOUT ROWID`);
+	} finally { db.close(); }
+	writeSession(agent, "project", "b.jsonl", simple("b", "a different question", "a different reply"));
+	const pass = await runPass(dir, sessions, { duty: 1 });
+	expect(pass.error).toBeUndefined();
+	expect(pass.index?.added).toBe(1);
+	const after = new DatabaseSync(databaseFile(dir), { readOnly: true });
+	try {
+		expect(after.prepare("PRAGMA table_info(index_failures)").all().map((r) => r.name)).toContain("failed_at_ms");
+	} finally { after.close(); }
+});
+
 test.skipIf(lacksPosixPermissions)("a session that failed is tried again after the retry time even when only its permissions were fixed", async () => {
 	const bad = writeSession(agent, "project", "bad.jsonl", simple("bad", "find the fixed file", "fixed answer"));
 	fs.chmodSync(bad, 0o000);

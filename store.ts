@@ -41,6 +41,11 @@ type FailureKind = "session" | "root";
  */
 export const FAILURE_RETRY_MS = 60 * 60 * 1000;
 const MATCH_FAILURE = "SELECT 1 FROM index_failures WHERE kind = ? AND file = ? AND size = ? AND mtime_ms = ? AND failed_at_ms > ?";
+/** An `index_failures` table from before `failed_at_ms` existed. Failures are only retry hints, so such a table is dropped. */
+const failuresLackClock = (db: DatabaseSync) => {
+	const columns = db.prepare("PRAGMA table_info(index_failures)").all().map((row) => row.name);
+	return columns.length > 0 && !columns.includes("failed_at_ms");
+};
 const BUSY_TIMEOUT_MS = 5000;
 export const SEARCH_IDLE_MS = 2 * 60 * 1000;
 const VECTOR_BLOCK_BYTES = 4 * 1024 * 1024;
@@ -230,7 +235,7 @@ export function withIndexState<T>(dir: string, check: (state?: {
 		if (version === 0 || version === 1) return check();
 		if (version > STORE_VERSION) throw new Error(`Unsupported session-search SQLite schema version: ${version}`);
 		const fileState = db.prepare("SELECT 1 FROM files WHERE file = ? AND size = ? AND mtime_ms = ?");
-		const failures = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'index_failures'").get() ? db.prepare(MATCH_FAILURE) : undefined;
+		const failures = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'index_failures'").get() && !failuresLackClock(db) ? db.prepare(MATCH_FAILURE) : undefined;
 		return check({
 			failed: (kind, { file, size, mtimeMs }) => !!failures?.get(kind, file, size, mtimeMs, Date.now() - FAILURE_RETRY_MS),
 			roots: version >= 3 ? db.prepare("SELECT dir FROM session_roots").all().map((row) => row.dir as string) : [],
@@ -263,6 +268,7 @@ export class StoreWriter {
 	constructor(db: DatabaseSync, dir: string) {
 		this.db = db;
 		this.dir = dir;
+		if (failuresLackClock(db)) db.exec("DROP TABLE index_failures");
 		db.exec(FAILURE_SCHEMA);
 		this.matchFailure = db.prepare(MATCH_FAILURE);
 		this.putFailure = db.prepare(`INSERT INTO index_failures VALUES (?, ?, ?, ?, ?)
