@@ -302,7 +302,7 @@ test("a version-three index can add metrics without invalidating existing reader
 	const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 	const db = new DatabaseSync(databaseFile(dir));
 	try {
-		db.exec("DROP TABLE index_passes");
+		db.exec("DROP TABLE index_passes; DROP TABLE index_failures");
 		expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(3);
 		expect(readPasses(dir)).toEqual([]);
 		writeSession(agent, "project", "b.jsonl", simple("b", "a different question", "a different reply"));
@@ -397,7 +397,7 @@ test.skipIf(lacksPosixPermissions)("root requests that cannot be unlinked do not
 });
 
 test("a settled session becomes word-searchable between embedding rounds of the same pass", async () => {
-	for (let i = 0; i < 3; i++) {
+	for (let i = 0; i < 5; i++) {
 		writeSession(agent, "project", `${i}.jsonl`, simple(`initial-${i}`, `backlog question ${i}`, `unique answer ${i}`));
 	}
 	const launches = path.join(agent, "launches");
@@ -412,9 +412,9 @@ test("a settled session becomes word-searchable between embedding rounds of the 
 	let calls = 0;
 	let foundDuringEmbedding = false;
 	api.embedDocuments = (docs, opts) => {
-		if (++calls === 1) {
-			writeSession(agent, "project", "later.jsonl", simple("later", "find the calendula", "another answer"));
-			time += 60_001; // The first round reaches its budget with one original chunk left.
+		if (++calls < 3) {
+			if (calls === 2) writeSession(agent, "project", "later.jsonl", simple("later", "find the calendula", "another answer"));
+			time += 60_001; // Force a new round while the backlog still remains.
 		} else {
 			foundDuringEmbedding = read((r) => r.lexical(["calendula"], 5).length > 0);
 		}
@@ -425,7 +425,7 @@ test("a settled session becomes word-searchable between embedding rounds of the 
 		expect(pass.error).toBeUndefined();
 		expect(foundDuringEmbedding).toBe(true);
 		expect(fs.readFileSync(launches, "utf8")).toBe("started\nstarted\n");
-		expect(readPasses(dir)).toMatchObject([{ files_processed: 4, chunks_added: 4, vectors_added: 4 }]);
+		expect(readPasses(dir)).toMatchObject([{ files_processed: 6, chunks_added: 6, vectors_added: 6 }]);
 	} finally { clock.mockRestore(); }
 });
 
