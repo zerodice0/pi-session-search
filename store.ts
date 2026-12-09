@@ -6,9 +6,29 @@ import * as path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { ParsedChunk } from "./extract.ts";
 import { type Hit, isHexPrefix, tokenize } from "./lexical.ts";
+import type { PassMetrics } from "./pass-metrics.ts";
 import { importSessionRoots } from "./session-roots.ts";
 
-const STORE_VERSION = 3;
+const STORE_VERSION = 4;
+const RETAIN_PASSES = 500;
+const PASS_SCHEMA = `CREATE TABLE IF NOT EXISTS index_passes (
+	id INTEGER PRIMARY KEY,
+	started_at_ms INTEGER NOT NULL,
+	duration_ms REAL NOT NULL,
+	files_processed INTEGER NOT NULL,
+	chunks_added INTEGER NOT NULL,
+	vectors_added INTEGER NOT NULL,
+	end_reason TEXT NOT NULL,
+	max_loop_delay_ms REAL NOT NULL,
+	rss_start_bytes INTEGER NOT NULL,
+	rss_end_bytes INTEGER NOT NULL,
+	rss_peak_bytes INTEGER NOT NULL,
+	child_max_loop_delay_ms REAL,
+	child_rss_start_bytes INTEGER,
+	child_rss_end_bytes INTEGER,
+	child_rss_peak_bytes INTEGER,
+	db_bytes INTEGER NOT NULL
+)`;
 const SESSION_ROOTS_SCHEMA = "CREATE TABLE session_roots (dir TEXT PRIMARY KEY) WITHOUT ROWID";
 const BUSY_TIMEOUT_MS = 5000;
 export const SEARCH_IDLE_MS = 10 * 60 * 1000;
@@ -53,6 +73,7 @@ const SCHEMA = `
 	);
 	CREATE TABLE files (file TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms REAL NOT NULL) WITHOUT ROWID;
 	${SESSION_ROOTS_SCHEMA};
+	${PASS_SCHEMA};
 	CREATE TABLE chunks (
 		seq INTEGER PRIMARY KEY,
 		id TEXT NOT NULL UNIQUE,
@@ -164,11 +185,12 @@ export function openForWrite(dir: string): StoreWriter {
 				db.exec(SCHEMA);
 				db.prepare("INSERT INTO metadata(singleton, identity) VALUES (1, ?)").run(randomUUID());
 			});
-		} else if (version === 1 || version === 2) {
+		} else if (version >= 1 && version < STORE_VERSION) {
 			transaction(db, () => {
 				// Reparse version-one files once to recover dialogue continuations without a speaker prefix.
 				if (version === 1) db.exec("DELETE FROM files");
-				db.exec(`${SESSION_ROOTS_SCHEMA}; PRAGMA user_version = ${STORE_VERSION}`);
+				if (version <= 2) db.exec(SESSION_ROOTS_SCHEMA);
+				db.exec(`${PASS_SCHEMA}; PRAGMA user_version = ${STORE_VERSION}`);
 			});
 		} else if (version !== STORE_VERSION) {
 			throw new Error(`Unsupported session-search SQLite schema version: ${version}`);
@@ -293,6 +315,27 @@ export class StoreWriter {
 				added += Number(this.putVector.run(bytes, seq).changes);
 			}
 			return { added, reset };
+		});
+	}
+
+	recordPass(m: PassMetrics): void {
+		transaction(this.db, () => {
+			this.db.prepare(`INSERT INTO index_passes (
+				started_at_ms, duration_ms, files_processed, chunks_added, vectors_added, end_reason,
+				max_loop_delay_ms, rss_start_bytes, rss_end_bytes, rss_peak_bytes,
+				child_max_loop_delay_ms, child_rss_start_bytes, child_rss_end_bytes, child_rss_peak_bytes, db_bytes
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`).run(
+				m.startedAtMs, m.durationMs, m.filesProcessed, m.chunksAdded, m.vectorsAdded, m.endReason,
+				m.maxLoopDelayMs, m.rssStartBytes, m.rssEndBytes, m.rssPeakBytes,
+				m.child?.maxLoopDelayMs ?? null, m.child?.rssStartBytes ?? null, m.child?.rssEndBytes ?? null, m.child?.rssPeakBytes ?? null,
+			);
+			this.db.prepare(`DELETE FROM index_passes WHERE id <= (
+				SELECT id FROM index_passes ORDER BY id DESC LIMIT 1 OFFSET ?
+			)`).run(RETAIN_PASSES);
+			// Page count includes committed pages still in the WAL, but not the WAL's own overhead.
+			this.db.exec(`UPDATE index_passes SET db_bytes =
+				(SELECT page_count FROM pragma_page_count) * (SELECT page_size FROM pragma_page_size)
+				WHERE id = last_insert_rowid()`);
 		});
 	}
 
@@ -529,4 +572,16 @@ export function storeFor(dir: string): Store {
 	let store = stores.get(dir);
 	if (!store) stores.set(dir, (store = new Store(dir)));
 	return store;
+}
+
+export function readPasses(dir: string) {
+	const file = databaseFile(dir);
+	if (!fs.existsSync(file)) return [];
+	const db = connect(file, true);
+	try {
+		if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'index_passes'").get()) return [];
+		return db.prepare("SELECT * FROM index_passes ORDER BY id DESC").all();
+	} finally {
+		db.close();
+	}
 }

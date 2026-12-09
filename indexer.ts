@@ -9,6 +9,7 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import type { EmbeddingApi } from "./embedding-link.ts";
 import { type LockFile, tryLockFile } from "./lockfile.ts";
+import { measureProcess } from "./pass-metrics.ts";
 import { SessionParser } from "./extract.ts";
 import { ARTIFACTS_DIR, teamSessionRoots } from "./session-roots.ts";
 import { openForWrite, type StoreWriter, writerLockFile } from "./store.ts";
@@ -192,7 +193,7 @@ export async function embedPending(store: StoreWriter, opts: PassOptions & { bud
 		let reset = false;
 		for (let i = 0; i < todo.length; i += EMBED_BATCH) {
 			if (opts.stop?.()) return { embedded, stopped: "stopped", more: true };
-			if (Date.now() > deadline) return { embedded, more: true };
+			if (Date.now() > deadline) return { embedded, stopped: "embedding budget reached", more: true };
 			const api = resolveEmbedding(opts.embedding);
 			if (!api) return { embedded, stopped: "embedding extension not found", more: true };
 			const seqs = todo.slice(i, i + EMBED_BATCH);
@@ -249,6 +250,9 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 	if (!lock) return { locked: false };
 	const summary: PassSummary = { locked: true };
 	let store: StoreWriter | undefined;
+	const startedAtMs = Date.now();
+	const started = performance.now();
+	const measure = measureProcess();
 	try {
 		store = openForWrite(dir);
 		const touch = () => {
@@ -261,11 +265,22 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 			summary.index = summary.index ? { ...idx, parsed: summary.index.parsed + idx.parsed, added: summary.index.added + idx.added } : idx;
 			const emb = await embedPending(store, o);
 			summary.embed = { ...emb, embedded: (summary.embed?.embedded ?? 0) + emb.embedded };
-			if (emb.stopped || !emb.more) break;
+			if ((emb.stopped && emb.stopped !== "embedding budget reached") || !emb.more) break;
 		}
 	} catch (e) {
 		summary.error = e instanceof Error ? e.message : String(e);
 	} finally {
+		try {
+			const metrics = measure.stop();
+			store?.recordPass({
+				...metrics, startedAtMs, durationMs: performance.now() - started,
+				filesProcessed: summary.index?.parsed ?? 0, chunksAdded: summary.index?.added ?? 0,
+				vectorsAdded: summary.embed?.embedded ?? 0,
+				endReason: summary.error ? "error" : opts.stop?.() ? "stopped" : summary.embed?.stopped ?? (summary.embed?.more ? "round limit reached" : "completed"),
+			});
+		} catch (e) {
+			summary.error ??= e instanceof Error ? e.message : String(e);
+		}
 		try {
 			store?.close();
 		} catch (e) {
