@@ -3,8 +3,9 @@ import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import extension from "../index.ts";
-import { resetEmbeddingState } from "../embedding.ts";
+import { EMBEDDING_MISSING, type EmbeddingApi } from "../embedding-link.ts";
 import { storeDir } from "../store.ts";
+import { eventsFor, fakeApi } from "./fake-embedding-api.ts";
 import { assistant, header, tempRoot, user, writeSession } from "./helpers.ts";
 
 let suite: string;
@@ -20,7 +21,6 @@ afterAll(() => {
 		if (v === undefined) delete process.env[k];
 		else process.env[k] = v;
 	}
-	resetEmbeddingState();
 	fs.rmSync(suite, { recursive: true, force: true });
 });
 beforeEach(() => {
@@ -29,14 +29,14 @@ beforeEach(() => {
 	process.env.PI_CODING_AGENT_DIR = agent;
 	process.env.PI_SESSION_SEARCH_START_DELAY_MS = "0";
 	delete process.env.PI_SUBAGENT_CHILD;
-	fs.writeFileSync(path.join(agent, "embedding.json"), JSON.stringify({ mode: "off", url: "", timeoutMs: 500 }));
-	resetEmbeddingState();
 });
 
-function load() {
+/** Load the extension into a stand-in `pi`; `provider` answers on its event bus as pi-embedding-gemma2 does. */
+function load(provider?: { current: EmbeddingApi | undefined }) {
 	const handlers: Record<string, ((...a: any[]) => any)[]> = {};
 	const tools: any[] = [];
-	extension({ on: (e: string, h: any) => void (handlers[e] ??= []).push(h), registerTool: (t: any) => void tools.push(t) } as any);
+	const events = { emit: (channel: string, data: unknown) => eventsFor(provider?.current).emit(channel, data) };
+	extension({ on: (e: string, h: any) => void (handlers[e] ??= []).push(h), registerTool: (t: any) => void tools.push(t), events } as any);
 	const fire = async (e: string) => {
 		for (const h of handlers[e] ?? []) await h({}, {});
 	};
@@ -65,6 +65,27 @@ test("a session indexes in the background and the tool then finds the conversati
 		expect(r.content[0].text).toContain("a.jsonl");
 		expect(r.content[0].text).toContain("a-u");
 		expect(r.details.returned).toBe(1);
+		expect(r.details.reason).toBe(EMBEDDING_MISSING);
+	} finally {
+		await fire("session_shutdown");
+	}
+});
+
+test("with the provider on the event bus, the background makes vectors and the tool answers by meaning too", async () => {
+	seed();
+	const provider = { current: fakeApi().api as EmbeddingApi | undefined };
+	const { tools, fire } = load(provider);
+	await fire("session_start");
+	try {
+		const vectors = path.join(storeDir(), "vectors.bin");
+		await until(() => fs.existsSync(vectors) && fs.statSync(vectors).size > 0);
+		const r = await tools[0].execute("id", { query: "lighthouse" });
+		expect(r.details.mode).toBe("hybrid");
+		expect(r.content[0].text.split("\n")[0]).toContain("의미 검색 + 단어 검색 (test/embed-1)");
+		// The provider is looked up for every search: once it is gone, word search answers.
+		provider.current = undefined;
+		const after = await tools[0].execute("id", { query: "lighthouse" });
+		expect(after.details.reason).toBe(EMBEDDING_MISSING);
 	} finally {
 		await fire("session_shutdown");
 	}

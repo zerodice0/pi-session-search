@@ -5,13 +5,14 @@
 import * as path from "node:path";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { connectEmbedding } from "./embedding-link.ts";
 import { createBackground, type Background } from "./indexer.ts";
 import { DEFAULT_LIMIT, MAX_LIMIT, searchSessions } from "./search.ts";
 import { storeDir } from "./store.ts";
 
 const DESC = `Search the conversations of earlier pi sessions on this machine (every project, not only the current one).
 Finds user messages, assistant text, compaction and branch summaries, and for tool calls the command that ran and the first line of its result. Each turn (a user message and the answer to it) is one unit; long turns are cut into pieces.
-Meaning search and word search are combined, so both a description ("why we stopped starting the server on every machine") and an exact string (a file name, port number, error code, commit hash) work. When the embedding server does not answer in time, word search alone answers, and the first line of the result says so.
+Meaning search and word search are combined, so both a description ("why we stopped starting the server on every machine") and an exact string (a file name, port number, error code, commit hash) work. When the pi-embedding-gemma2 extension is not loaded or its server does not answer in time, word search alone answers, and the first line of the result says so.
 Returns up to ${MAX_LIMIT} results (default ${DEFAULT_LIMIT}); each has the session file path, the entry id, the time, the working directory and the part that matched. Read the session file around the entry id for the full conversation.
 Sessions are indexed in the background, so the newest conversations (the last couple of minutes) and, right after first use, older ones may be missing.
 Omit \`limit\` when you do not set it; never pass the text "null".`;
@@ -20,13 +21,15 @@ export default function (pi: ExtensionAPI) {
 	/** Subagent children read the index but never write it. */
 	const child = process.env.PI_SUBAGENT_CHILD === "1";
 	let background: Background | undefined;
+	/** Looked up again for every search and every embedding batch, so a reloaded provider is found. */
+	const embedding = () => connectEmbedding(pi);
 
 	pi.on("session_start", () => {
 		background?.stop();
 		background = undefined;
 		if (child) return;
 		const delay = Number(process.env.PI_SESSION_SEARCH_START_DELAY_MS);
-		background = createBackground({ dir: storeDir(), sessionsDir: path.join(getAgentDir(), "sessions"), startDelayMs: Number.isFinite(delay) && delay >= 0 && process.env.PI_SESSION_SEARCH_START_DELAY_MS ? delay : undefined });
+		background = createBackground({ dir: storeDir(), sessionsDir: path.join(getAgentDir(), "sessions"), startDelayMs: Number.isFinite(delay) && delay >= 0 && process.env.PI_SESSION_SEARCH_START_DELAY_MS ? delay : undefined, embedding });
 		background.start();
 	});
 	pi.on("session_shutdown", () => {
@@ -45,7 +48,7 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_id, p) {
 			background?.kick();
-			const r = await searchSessions(p, { child });
+			const r = await searchSessions(p, { child, embedding });
 			return { content: [{ type: "text", text: r.text }], details: { mode: r.mode, returned: r.returned, reason: r.reason } };
 		},
 	});

@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { embedDocuments } from "./embedding.ts";
+import type { EmbeddingApi } from "./embedding-link.ts";
 import { type LockFile, tryLockFile } from "./lockfile.ts";
 import { SessionParser } from "./extract.ts";
 import {
@@ -101,6 +101,22 @@ export interface PassOptions {
 	/** Session files modified within this many ms are left for a later pass. */
 	settleMs?: number;
 	now?: () => number;
+	/**
+	 * The embedding API, or a lookup that finds it. A lookup is asked again for every batch, so a long pass
+	 * notices when the provider extension went away (after `/reload`). Without an API no vectors are made.
+	 */
+	embedding?: EmbeddingSource;
+}
+
+export type EmbeddingSource = EmbeddingApi | (() => EmbeddingApi | undefined);
+
+/** The API behind `source` now; undefined when there is none or the lookup fails. */
+export function resolveEmbedding(source: EmbeddingSource | undefined): EmbeddingApi | undefined {
+	try {
+		return typeof source === "function" ? source() : source;
+	} catch {
+		return undefined;
+	}
 }
 
 export interface IndexResult {
@@ -197,7 +213,9 @@ export async function embedPending(store: Store, opts: PassOptions & { budgetMs?
 				const r = recs.get(s)!;
 				return { title: oneLine(r.head || (r.kind === "turn" ? r.text : "요약"), 80), text: r.text };
 			});
-			const r = await embedDocuments(docs, { timeoutMs: EMBED_TIMEOUT_MS, batch: EMBED_BATCH });
+			const api = resolveEmbedding(opts.embedding);
+			if (!api) return { embedded, stopped: "embedding extension not found", more: true };
+			const r = await api.embedDocuments(docs, { timeoutMs: EMBED_TIMEOUT_MS, batch: EMBED_BATCH }).catch(() => undefined);
 			if (!r || r.vectors.length !== docs.length) return { embedded, stopped: "embedding server unavailable", more: true };
 			const before = store.meta;
 			const meta = useVectorModel(dir, r.info);
@@ -287,7 +305,7 @@ export interface Background {
  * lets one of them work at a time, and the others find it taken and try again later, so the work moves on
  * when the process that held it exits.
  */
-export function createBackground(opts: { dir: string; sessionsDir: string; intervalMs?: number; startDelayMs?: number; duty?: number }): Background {
+export function createBackground(opts: { dir: string; sessionsDir: string; intervalMs?: number; startDelayMs?: number; duty?: number; embedding?: EmbeddingSource }): Background {
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let first: ReturnType<typeof setTimeout> | undefined;
 	let stopped = false;
@@ -298,7 +316,7 @@ export function createBackground(opts: { dir: string; sessionsDir: string; inter
 		if (running || stopped) return;
 		running = true;
 		try {
-			await runPass(opts.dir, opts.sessionsDir, { duty: opts.duty, stop: () => stopped });
+			await runPass(opts.dir, opts.sessionsDir, { duty: opts.duty, stop: () => stopped, embedding: opts.embedding });
 		} finally {
 			running = false;
 			lastEnd = Date.now();

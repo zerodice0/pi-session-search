@@ -2,11 +2,11 @@
 import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { resetEmbeddingState } from "../embedding.ts";
+import { EMBEDDING_MISSING, type EmbeddingApi } from "../embedding-link.ts";
 import { embedPending, indexSessions } from "../indexer.ts";
 import { fuse, searchLimit, searchSessions, snippet } from "../search.ts";
 import { openForWrite, storeDir, storeFor } from "../store.ts";
-import { fakeServer } from "./fake-embed-server.ts";
+import { fakeApi } from "./fake-embedding-api.ts";
 import { assistant, branchSummary, header, tempRoot, toolResult, user, writeSession } from "./helpers.ts";
 
 let suite: string;
@@ -20,26 +20,23 @@ beforeAll(() => {
 afterAll(() => {
 	if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = saved;
-	resetEmbeddingState();
 	fs.rmSync(suite, { recursive: true, force: true });
 });
 beforeEach(() => {
 	agent = path.join(suite, `case-${++n}`, "agent");
 	fs.mkdirSync(agent, { recursive: true });
 	process.env.PI_CODING_AGENT_DIR = agent;
-	resetEmbeddingState();
 });
 
-const useServer = (url: string, extra: object = {}) => fs.writeFileSync(path.join(agent, "embedding.json"), JSON.stringify({ mode: "on", url, timeoutMs: 1000, ...extra }));
 const conv = (id: string, q: string, a: string, cwd = "/work/demo") => [header(cwd, id), user(`${id}-u`, null, q), assistant(`${id}-a`, `${id}-u`, [{ text: a }])];
 
-async function build(withVectors: boolean) {
+async function build(embedding?: EmbeddingApi) {
 	const dir = storeDir();
 	openForWrite(dir);
 	const store = storeFor(dir);
 	await store.refresh();
 	await indexSessions(store, path.join(agent, "sessions"), { duty: 1 });
-	if (withVectors) await embedPending(store, { duty: 1 });
+	if (embedding) await embedPending(store, { duty: 1, embedding });
 	return store;
 }
 
@@ -54,116 +51,102 @@ function seed() {
 }
 
 test("meaning search finds a chunk that shares no word with the query, and the answer says which method ran", async () => {
-	const srv = fakeServer();
-	useServer(srv.url);
-	try {
-		seed();
-		await build(true);
-		const r = await searchSessions({ query: "machine launch failure" });
-		expect(r.mode).toBe("hybrid");
-		expect(r.text.split("\n")[0]).toContain("의미 검색 + 단어 검색 (test/embed-1)");
-		const first = r.text.split("\n\n")[1];
-		expect(first).toContain("s1.jsonl");
-		expect(first).toContain("항목 id: s1-u");
-		expect(first).toContain("/work/demo");
-		expect(first).toMatch(/의미 #1/);
-	} finally {
-		srv.stop();
-	}
+	const { api } = fakeApi();
+	seed();
+	await build(api);
+	const r = await searchSessions({ query: "machine launch failure" }, { embedding: api });
+	expect(r.mode).toBe("hybrid");
+	expect(r.text.split("\n")[0]).toContain("의미 검색 + 단어 검색 (test/embed-1)");
+	const first = r.text.split("\n\n")[1];
+	expect(first).toContain("s1.jsonl");
+	expect(first).toContain("항목 id: s1-u");
+	expect(first).toContain("/work/demo");
+	expect(first).toMatch(/의미 #1/);
 });
 
 test("an exact string (port, file name, hash prefix) finds its chunk even when meaning search disagrees", async () => {
-	const srv = fakeServer();
-	useServer(srv.url);
-	try {
-		seed();
-		await build(true);
-		for (const [q, file] of [["18765", "s2.jsonl"], ["embedding.ts", "s2.jsonl"], ["3f9a1c7", "s4.jsonl"]] as const) {
-			const r = await searchSessions({ query: q });
-			expect(r.text.split("\n\n")[1]).toContain(file);
-			expect(r.text.split("\n\n")[1]).toContain("단어 #1");
-		}
-	} finally {
-		srv.stop();
+	const { api } = fakeApi();
+	seed();
+	await build(api);
+	for (const [q, file] of [["18765", "s2.jsonl"], ["embedding.ts", "s2.jsonl"], ["3f9a1c7", "s4.jsonl"]] as const) {
+		const r = await searchSessions({ query: q }, { embedding: api });
+		expect(r.mode).toBe("hybrid");
+		expect(r.text.split("\n\n")[1]).toContain(file);
+		expect(r.text.split("\n\n")[1]).toContain("단어 #1");
 	}
 });
 
-test("a wrong server address gives the word search answer and names the reason", async () => {
-	useServer("http://127.0.0.1:9");
+test("without the provider extension the word search answers and says the extension is missing", async () => {
 	seed();
-	await build(false);
-	const t = Date.now();
-	const r = await searchSessions({ query: "18765" });
-	expect(Date.now() - t).toBeLessThan(2500);
+	await build();
+	for (const embedding of [undefined, () => undefined, () => { throw new Error("stale pi"); }]) {
+		const r = await searchSessions({ query: "18765" }, { embedding });
+		expect(r.mode).toBe("lexical");
+		expect(r.reason).toBe(EMBEDDING_MISSING);
+		expect(r.text).toContain(`이유: ${EMBEDDING_MISSING}`);
+		expect(r.text.split("\n\n")[1]).toContain("s2.jsonl");
+	}
+});
+
+test("a server that cannot be reached gives the word search answer and names the reason", async () => {
+	const { api } = fakeApi({ down: true });
+	seed();
+	await build();
+	const r = await searchSessions({ query: "18765" }, { embedding: api });
 	expect(r.mode).toBe("lexical");
 	expect(r.text.split("\n")[0]).toContain("검색 방식: 단어 검색");
-	expect(r.text).toContain("이유: 임베딩 서버를 쓸 수 없음");
+	expect(r.text).toContain("이유: 임베딩 서버를 쓸 수 없음: unreachable (connection refused)");
 	expect(r.text.split("\n\n")[1]).toContain("s2.jsonl");
 });
 
-test("a server that answers too slowly does not hold the search past its time budget", async () => {
-	const srv = fakeServer();
-	useServer(srv.url);
-	try {
-		seed();
-		await build(true);
-		srv.opt.embedDelayMs = 3000;
-		resetEmbeddingState();
-		useServer(srv.url, { timeoutMs: 300 });
-		const t = Date.now();
-		const r = await searchSessions({ query: "embedding.ts" });
-		expect(Date.now() - t).toBeLessThan(1500);
-		expect(r.mode).toBe("lexical");
-		expect(r.text.split("\n\n")[1]).toContain("s2.jsonl");
-	} finally {
-		srv.stop();
-	}
+test("a server that answers too slowly does not hold the search past the settings' time budget", async () => {
+	const fake = fakeApi();
+	seed();
+	await build(fake.api);
+	fake.opt.delayMs = 3000;
+	fake.opt.settings = { timeoutMs: 300 };
+	const t = Date.now();
+	const r = await searchSessions({ query: "embedding.ts" }, { embedding: fake.api });
+	expect(Date.now() - t).toBeLessThan(1500);
+	expect(r.mode).toBe("lexical");
+	expect(r.text.split("\n\n")[1]).toContain("s2.jsonl");
 });
 
-test("embedding turned off, no address, or vectors not built yet each answer with the word search and say why", async () => {
+test("embedding turned off, no address, an unusable settings file, or vectors not built yet each answer with the word search and say why", async () => {
 	seed();
-	await build(false);
-	fs.writeFileSync(path.join(agent, "embedding.json"), JSON.stringify({ mode: "off", url: "http://127.0.0.1:9", timeoutMs: 500 }));
-	expect((await searchSessions({ query: "daemon" })).reason).toContain("꺼져 있음");
-	fs.writeFileSync(path.join(agent, "embedding.json"), JSON.stringify({ mode: "on", url: "", timeoutMs: 500 }));
-	expect((await searchSessions({ query: "daemon" })).reason).toContain("주소가 설정되지 않음");
-	const srv = fakeServer();
-	try {
-		useServer(srv.url);
-		const r = await searchSessions({ query: "daemon" });
-		expect(r.reason).toContain("벡터가 아직 없음");
-		expect(r.text.split("\n\n")[1]).toContain("s1.jsonl");
-	} finally {
-		srv.stop();
-	}
+	await build();
+	const fake = fakeApi({ settings: { mode: "off" } });
+	expect((await searchSessions({ query: "daemon" }, { embedding: fake.api })).reason).toContain("꺼져 있음");
+	fake.opt.settings = { url: "" };
+	expect((await searchSessions({ query: "daemon" }, { embedding: fake.api })).reason).toContain("주소가 설정되지 않음");
+	// The query still goes to the provider without an address: it may ask for one on the first search.
+	expect(fake.calls.at(-1)?.kind).toBe("query");
+	fake.opt.settings = { invalid: "JSON이 아님" };
+	expect((await searchSessions({ query: "daemon" }, { embedding: fake.api })).reason).toContain("설정 파일을 쓸 수 없음: JSON이 아님");
+	fake.opt.settings = {};
+	const r = await searchSessions({ query: "daemon" }, { embedding: fake.api });
+	expect(r.reason).toContain("벡터가 아직 없음");
+	expect(r.text.split("\n\n")[1]).toContain("s1.jsonl");
 });
 
 test("vectors made with another model are not compared with the query", async () => {
-	const srv = fakeServer({ model: "test/embed-1" });
-	useServer(srv.url);
-	try {
-		seed();
-		await build(true);
-		srv.opt.model = "test/embed-2";
-		resetEmbeddingState();
-		const r = await searchSessions({ query: "daemon" });
-		expect(r.mode).toBe("lexical");
-		expect(r.reason).toContain("다름");
-	} finally {
-		srv.stop();
-	}
+	const fake = fakeApi({ model: "test/embed-1" });
+	seed();
+	await build(fake.api);
+	fake.opt.model = "test/embed-2";
+	const r = await searchSessions({ query: "daemon" }, { embedding: fake.api });
+	expect(r.mode).toBe("lexical");
+	expect(r.reason).toContain("다름");
 });
 
 test("one result per turn, however many pieces matched", async () => {
-	useServer("http://127.0.0.1:9");
 	writeSession(agent, "--proj--", "long.jsonl", conv("l", "Explain widgets", `widget ${"filler ".repeat(100)}\n\n`.repeat(8)));
-	await build(false);
+	await build();
 	const r = await searchSessions({ query: "widget", limit: 10 });
 	expect(r.returned).toBe(1);
 });
 
 test("no index yet, empty query and limits", async () => {
-	useServer("http://127.0.0.1:9");
 	expect((await searchSessions({ query: "anything" })).text).toContain("아직 색인된 세션이 없습니다");
 	expect((await searchSessions({ query: "  " })).returned).toBe(0);
 	expect(searchLimit(undefined)).toBe(5);
@@ -175,9 +158,8 @@ test("no index yet, empty query and limits", async () => {
 });
 
 test("a query nothing matches says so", async () => {
-	useServer("http://127.0.0.1:9");
 	seed();
-	await build(false);
+	await build();
 	expect((await searchSessions({ query: "zzzqqq" })).text).toContain("일치하는 항목이 없습니다");
 });
 

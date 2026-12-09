@@ -3,10 +3,9 @@
 import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { resetEmbeddingState } from "../embedding.ts";
 import { EMBED_BATCH, embedPending, indexSessions, listSessionFiles, runPass, tryWriterLock } from "../indexer.ts";
 import { appendChunks, appendVectors, openForWrite, readState, Store, storeDir, storeFor, useVectorModel, writerLockFile } from "../store.ts";
-import { fakeServer } from "./fake-embed-server.ts";
+import { fakeApi } from "./fake-embedding-api.ts";
 import { assistant, header, tempRoot, toolResult, user, writeSession, jsonl } from "./helpers.ts";
 
 let suite: string;
@@ -22,7 +21,6 @@ beforeAll(() => {
 afterAll(() => {
 	if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = saved;
-	resetEmbeddingState();
 	fs.rmSync(suite, { recursive: true, force: true });
 });
 beforeEach(() => {
@@ -31,10 +29,8 @@ beforeEach(() => {
 	process.env.PI_CODING_AGENT_DIR = agent;
 	dir = storeDir();
 	sessions = path.join(agent, "sessions");
-	resetEmbeddingState();
 });
 
-const useServer = (url: string, extra: object = {}) => fs.writeFileSync(path.join(agent, "embedding.json"), JSON.stringify({ mode: "on", url, timeoutMs: 1000, ...extra }));
 const simple = (id: string, q: string, a: string, cwd = "/work/demo") => [header(cwd, id), user(`${id}-u`, null, q), assistant(`${id}-a`, `${id}-u`, [{ text: a }])];
 const opened = async () => {
 	openForWrite(dir);
@@ -100,44 +96,57 @@ test("a file that cannot be a session is remembered and not read again", async (
 });
 
 test("documents are embedded two at a time, conversation first and tool-only pieces last", async () => {
-	const srv = fakeServer();
-	useServer(srv.url);
-	try {
-		// The first piece of this turn holds the conversation; the second holds only tool lines.
-		const calls = Array.from({ length: 6 }, (_, i) => ({ call: { id: `c${i}`, name: "bash", args: { command: `echo laterpieceonly ${i} ${"x".repeat(80)}` } } }));
-		const long = [header("/work/demo", "l"), user("l-u", null, "long question"), assistant("l-a", "l-u", [{ text: "word ".repeat(310) }, ...calls])];
-		writeSession(agent, "--proj--", "a.jsonl", simple("a", "question about the server", "answer about the daemon"));
-		writeSession(agent, "--proj--", "b.jsonl", simple("b", "question about a crash", "answer about an error"));
-		writeSession(agent, "--proj--", "c.jsonl", simple("c", "question about a signature", "answer about codesign"));
-		writeSession(agent, "--proj--", "e.jsonl", long);
-		const store = await opened();
-		await indexSessions(store, sessions, { duty: 1 });
-		const total = store.chunkCount;
-		const r = await embedPending(store, { duty: 1 });
-		expect(r.more).toBe(false);
-		expect(r.embedded).toBe(total);
-		await store.refresh();
-		expect(store.vectorCount).toBe(total);
-		const reqs = srv.docRequests();
-		expect(reqs.length).toBeGreaterThanOrEqual(Math.ceil(total / EMBED_BATCH));
-		for (const q of reqs) expect(q.body.docs.length).toBeLessThanOrEqual(EMBED_BATCH);
-		const texts = reqs.flatMap((q) => q.body.docs.map((d: any) => d.text as string));
-		const toolOnlyAt = texts.findIndex((t) => t.includes("laterpieceonly") && !t.includes("사용자:") && !t.includes("어시스턴트:"));
-		expect(toolOnlyAt).toBe(texts.length - 1);
-	} finally {
-		srv.stop();
-	}
+	const fake = fakeApi();
+	// The first piece of this turn holds the conversation; the second holds only tool lines.
+	const calls = Array.from({ length: 6 }, (_, i) => ({ call: { id: `c${i}`, name: "bash", args: { command: `echo laterpieceonly ${i} ${"x".repeat(80)}` } } }));
+	const long = [header("/work/demo", "l"), user("l-u", null, "long question"), assistant("l-a", "l-u", [{ text: "word ".repeat(310) }, ...calls])];
+	writeSession(agent, "--proj--", "a.jsonl", simple("a", "question about the server", "answer about the daemon"));
+	writeSession(agent, "--proj--", "b.jsonl", simple("b", "question about a crash", "answer about an error"));
+	writeSession(agent, "--proj--", "c.jsonl", simple("c", "question about a signature", "answer about codesign"));
+	writeSession(agent, "--proj--", "e.jsonl", long);
+	const store = await opened();
+	await indexSessions(store, sessions, { duty: 1 });
+	const total = store.chunkCount;
+	const r = await embedPending(store, { duty: 1, embedding: fake.api });
+	expect(r.more).toBe(false);
+	expect(r.embedded).toBe(total);
+	await store.refresh();
+	expect(store.vectorCount).toBe(total);
+	expect(store.modelInfo?.model).toBe("test/embed-1");
+	const reqs = fake.docRequests();
+	expect(reqs.length).toBeGreaterThanOrEqual(Math.ceil(total / EMBED_BATCH));
+	for (const q of reqs) expect(q.docs!.length).toBeLessThanOrEqual(EMBED_BATCH);
+	const texts = reqs.flatMap((q) => q.docs!.map((d) => d.text));
+	const toolOnlyAt = texts.findIndex((t) => t.includes("laterpieceonly") && !t.includes("사용자:") && !t.includes("어시스턴트:"));
+	expect(toolOnlyAt).toBe(texts.length - 1);
 });
 
 test("when the embedding server is down, embedding stops without an error and indexing still worked", async () => {
-	useServer("http://127.0.0.1:9");
 	writeSession(agent, "--proj--", "a.jsonl", simple("a", "question about alpha", "answer about alpha"));
 	const store = await opened();
 	await indexSessions(store, sessions, { duty: 1 });
-	const r = await embedPending(store, { duty: 1 });
+	const r = await embedPending(store, { duty: 1, embedding: fakeApi({ down: true }).api });
 	expect(r.embedded).toBe(0);
-	expect(r.stopped).toBeDefined();
+	expect(r.stopped).toBe("embedding server unavailable");
+	expect(r.more).toBe(true);
 	expect(store.chunkCount).toBe(1);
+});
+
+test("without the provider extension no vectors are made, and a lookup is asked again for every batch", async () => {
+	for (const id of ["a", "b", "c", "d", "e"]) writeSession(agent, "--proj--", `${id}.jsonl`, simple(id, `question about ${id}`, `answer about ${id}`));
+	const store = await opened();
+	await indexSessions(store, sessions, { duty: 1 });
+	expect(await embedPending(store, { duty: 1 })).toEqual({ embedded: 0, stopped: "embedding extension not found", more: true });
+	// The provider answers for the first batch, then goes away (as after /reload).
+	const fake = fakeApi();
+	let lookups = 0;
+	const r = await embedPending(store, { duty: 1, embedding: () => (++lookups === 1 ? fake.api : undefined) });
+	expect(r).toEqual({ embedded: EMBED_BATCH, stopped: "embedding extension not found", more: true });
+	expect(lookups).toBe(2);
+	const again = await embedPending(store, { duty: 1, embedding: fake.api });
+	expect(again.more).toBe(false);
+	await store.refresh();
+	expect(store.vectorCount).toBe(store.chunkCount);
 });
 
 test("a changed embedding model drops the vectors made with the old one", async () => {

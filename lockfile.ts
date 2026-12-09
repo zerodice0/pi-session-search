@@ -1,8 +1,7 @@
 /**
- * Cross-process lock files. This is a copy of the lock helpers of the shared embedding client
- * (pi-autolearn's `embedding.ts`, lines "A held lock file" to `withFileLockSync`); the function
- * bodies are kept identical so a fix in one copy can be carried over to the others as is.
- * It may import only node builtins.
+ * Cross-process lock files. This file is a verbatim copy in pi-embedding-gemma2, pi-autolearn and
+ * pi-session-search: when you change it in one of them, copy it byte for byte to the others, so the
+ * lock files they share keep one format (`<pid>\n<token>\n`). It imports only node builtins.
  */
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";

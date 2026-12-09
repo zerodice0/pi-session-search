@@ -1,10 +1,12 @@
 /**
  * `session_search`: word search (BM25) and meaning search (embedding similarity) over the chunks, merged by
- * weighted reciprocal-rank fusion. Without an embedding answer within the settings' time budget the word
- * search answers alone, and the first line of the result says so and why.
+ * weighted reciprocal-rank fusion. Query embeddings come from the pi-embedding-gemma2 extension's API.
+ * Without that API, or without its answer within the settings' time budget, the word search answers
+ * alone, and the first line of the result says so and why.
  */
 import * as path from "node:path";
-import { embedQueries, embeddingStatus, embeddingStatusLine, loadEmbeddingConfig } from "./embedding.ts";
+import { EMBEDDING_MISSING, type EmbeddingApi } from "./embedding-link.ts";
+import { type EmbeddingSource, resolveEmbedding } from "./indexer.ts";
 import { isIdentifierLike, tokenize } from "./lexical.ts";
 import { type ChunkRecord, type Store, storeDir, storeFor } from "./store.ts";
 
@@ -97,24 +99,30 @@ export interface SearchAnswer {
 	reason?: string;
 }
 
+/** Why the provider gave no query vector, from its settings and status. */
+function whyNoEmbedding(api: EmbeddingApi): string {
+	const { mode, url, invalid } = api.settings();
+	if (invalid) return `임베딩 설정 파일을 쓸 수 없음: ${invalid}`;
+	if (mode !== "on") return "임베딩 검색이 꺼져 있음";
+	if (!url) return "임베딩 서버 주소가 설정되지 않음";
+	return `임베딩 서버를 쓸 수 없음: ${api.statusLine()}`;
+}
+
 const header = (mode: string, store: Store, shown: number, extra = "") => `검색 방식: ${mode} · 조각 ${store.chunkCount}개 중 ${shown}개 표시${extra}`;
 
 export async function searchSessions(
 	q: { query: string; limit?: unknown },
-	opts: { dir?: string; child?: boolean } = {},
+	opts: { dir?: string; child?: boolean; embedding?: EmbeddingSource } = {},
 ): Promise<SearchAnswer> {
 	const query = (q.query ?? "").trim();
 	const limit = searchLimit(q.limit);
 	if (!query) return { text: "검색어가 비어 있습니다.", returned: 0, mode: "lexical", reason: "검색어 없음" };
 	const store = storeFor(opts.dir ?? storeDir());
 
-	// The query embedding and the loading of new chunks run side by side.
-	const { config, invalid } = loadEmbeddingConfig();
-	let off: string | undefined;
-	if (invalid) off = `임베딩 설정 파일을 쓸 수 없음: ${invalid}`;
-	else if (config.mode !== "on") off = "임베딩 검색이 꺼져 있음";
-	else if (!config.url) off = "임베딩 서버 주소가 설정되지 않음";
-	const embedding = off ? Promise.resolve(undefined) : embedQueries([query], { deadlineMs: config.timeoutMs });
+	// The query embedding and the loading of new chunks run side by side. The query is sent even without a
+	// server address: the provider may ask for one on the first search.
+	const api = resolveEmbedding(opts.embedding);
+	const embedding = api ? api.embedQueries([query], { deadlineMs: api.settings().timeoutMs }).catch(() => undefined) : Promise.resolve(undefined);
 	await store.refresh();
 	const embedded = await embedding;
 
@@ -122,8 +130,7 @@ export async function searchSessions(
 		return { text: "아직 색인된 세션이 없습니다. 백그라운드 색인이 끝나면 검색됩니다.", returned: 0, mode: "lexical", reason: "색인이 비어 있음" };
 	}
 
-	let reason = off;
-	if (!reason && !embedded) reason = `임베딩 서버를 쓸 수 없음: ${embeddingStatusLine(embeddingStatus())}`;
+	let reason = api ? (embedded ? undefined : whyNoEmbedding(api)) : EMBEDDING_MISSING;
 	let semantic: { doc: number; score: number }[] = [];
 	if (!reason && embedded) {
 		const have = store.modelInfo;
