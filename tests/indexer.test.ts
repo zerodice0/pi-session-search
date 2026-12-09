@@ -4,7 +4,7 @@ import { test, expect, beforeAll, afterAll, beforeEach, afterEach, spyOn } from 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { EMBED_BATCH, embedPending, indexSessions, listSessionFiles, runPass, tryWriterLock } from "../indexer.ts";
-import { databaseFile, openForWrite, readPasses, Store, storeFor, StoreWriter, withIndexState, writerLockFile } from "../store.ts";
+import { databaseFile, FAILURE_RETRY_MS, openForWrite, readPasses, Store, storeFor, StoreWriter, withIndexState, writerLockFile } from "../store.ts";
 import { workerLaunch } from "../index-client.ts";
 import { queueSessionRoot } from "../session-roots.ts";
 import { tryChildLock, watchWriterLock } from "../writer-lock.ts";
@@ -371,6 +371,23 @@ test.skipIf(lacksPosixPermissions)("a chmod 000 session does not trigger another
 	fs.utimesSync(bad, 42, 42);
 	expect((await runPass(dir, sessions, { duty: 1 })).index?.parsed).toBe(1);
 	expect(read((r) => r.chunkCount)).toBe(2);
+});
+
+test.skipIf(lacksPosixPermissions)("a session that failed is tried again after the retry time even when only its permissions were fixed", async () => {
+	const bad = writeSession(agent, "project", "bad.jsonl", simple("bad", "find the fixed file", "fixed answer"));
+	fs.chmodSync(bad, 0o000);
+	try {
+		expect((await runPass(dir, sessions, { duty: 1 })).index?.parsed).toBe(0);
+	} finally { fs.chmodSync(bad, 0o600); }
+	// chmod leaves size and mtime alone, so the failure still matches until it is old enough.
+	expect((await runPass(dir, sessions, { duty: 1 })).child).toBeUndefined();
+	const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+	const db = new DatabaseSync(databaseFile(dir));
+	try {
+		db.prepare("UPDATE index_failures SET failed_at_ms = ?").run(Date.now() - FAILURE_RETRY_MS - 1000);
+	} finally { db.close(); }
+	expect((await runPass(dir, sessions, { duty: 1 })).index?.parsed).toBe(1);
+	expect(read((r) => r.chunkCount)).toBe(1);
 });
 
 test.skipIf(lacksPosixPermissions)("root requests that cannot be unlinked do not keep starting workers", async () => {

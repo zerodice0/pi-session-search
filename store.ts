@@ -31,11 +31,16 @@ const PASS_SCHEMA = `CREATE TABLE IF NOT EXISTS index_passes (
 )`;
 const SESSION_ROOTS_SCHEMA = "CREATE TABLE session_roots (dir TEXT PRIMARY KEY) WITHOUT ROWID";
 const FAILURE_SCHEMA = `CREATE TABLE IF NOT EXISTS index_failures (
-	kind TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL, mtime_ms REAL NOT NULL,
+	kind TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL, mtime_ms REAL NOT NULL, failed_at_ms REAL NOT NULL,
 	PRIMARY KEY (kind, file)
 ) WITHOUT ROWID`;
 type FailureKind = "session" | "root";
-const MATCH_FAILURE = "SELECT 1 FROM index_failures WHERE kind = ? AND file = ? AND size = ? AND mtime_ms = ?";
+/**
+ * A file that failed is not tried again until it changes or this much time has passed. The time limit
+ * covers fixes that leave size and mtime alone (a chmod) and errors that pass by themselves (EIO, EMFILE).
+ */
+export const FAILURE_RETRY_MS = 60 * 60 * 1000;
+const MATCH_FAILURE = "SELECT 1 FROM index_failures WHERE kind = ? AND file = ? AND size = ? AND mtime_ms = ? AND failed_at_ms > ?";
 const BUSY_TIMEOUT_MS = 5000;
 export const SEARCH_IDLE_MS = 10 * 60 * 1000;
 const VECTOR_BLOCK_BYTES = 4 * 1024 * 1024;
@@ -227,7 +232,7 @@ export function withIndexState<T>(dir: string, check: (state?: {
 		const fileState = db.prepare("SELECT 1 FROM files WHERE file = ? AND size = ? AND mtime_ms = ?");
 		const failures = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'index_failures'").get() ? db.prepare(MATCH_FAILURE) : undefined;
 		return check({
-			failed: (kind, { file, size, mtimeMs }) => !!failures?.get(kind, file, size, mtimeMs),
+			failed: (kind, { file, size, mtimeMs }) => !!failures?.get(kind, file, size, mtimeMs, Date.now() - FAILURE_RETRY_MS),
 			roots: version >= 3 ? db.prepare("SELECT dir FROM session_roots").all().map((row) => row.dir as string) : [],
 			indexed: (file, size, mtimeMs) => !!fileState.get(file, size, mtimeMs),
 			hasPendingVectors: () => !!db.prepare(`SELECT 1 FROM chunks WHERE embeddable = 1
@@ -260,8 +265,8 @@ export class StoreWriter {
 		this.dir = dir;
 		db.exec(FAILURE_SCHEMA);
 		this.matchFailure = db.prepare(MATCH_FAILURE);
-		this.putFailure = db.prepare(`INSERT INTO index_failures VALUES (?, ?, ?, ?)
-			ON CONFLICT(kind, file) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms`);
+		this.putFailure = db.prepare(`INSERT INTO index_failures VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(kind, file) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms, failed_at_ms = excluded.failed_at_ms`);
 		this.deleteFailure = db.prepare("DELETE FROM index_failures WHERE kind = ? AND file = ?");
 		this.fileState = db.prepare("SELECT 1 FROM files WHERE file = ? AND size = ? AND mtime_ms = ?");
 		this.putFileState = db.prepare(`INSERT INTO files VALUES (?, ?, ?) ON CONFLICT(file) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms`);
@@ -286,11 +291,11 @@ export class StoreWriter {
 	}
 
 	failed(kind: FailureKind, { file, size, mtimeMs }: FileState): boolean {
-		return !!this.matchFailure.get(kind, file, size, mtimeMs);
+		return !!this.matchFailure.get(kind, file, size, mtimeMs, Date.now() - FAILURE_RETRY_MS);
 	}
 
 	markFailed(kind: FailureKind, { file, size, mtimeMs }: FileState): void {
-		this.putFailure.run(kind, file, size, mtimeMs);
+		this.putFailure.run(kind, file, size, mtimeMs, Date.now());
 	}
 
 	additionalSessionRoots(): string[] {
