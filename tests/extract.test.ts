@@ -66,12 +66,14 @@ test("a long turn is cut into pieces that carry the opening of the question", ()
 	expect(p.chunks.every((c) => c.parts === p.chunks.length)).toBe(true);
 	expect(p.chunks[0].head).toBe("");
 	expect(p.chunks[1].head).toBe("Explain the long thing");
+	expect(p.chunks.every((c) => c.hasDialogue)).toBe(true);
 });
 
 test("splitBlocks keeps short blocks whole and joins a tiny tail to the piece before it", () => {
-	expect(splitBlocks(["aaa", "bbb"])).toEqual(["aaa\nbbb"]);
-	const pieces = splitBlocks(["x".repeat(1500), "tail"]);
-	expect(pieces.length).toBe(1);
+	const block = (text: string, hasDialogue = false) => ({ text, hasDialogue });
+	expect(splitBlocks([block("aaa"), block("bbb", true)])).toEqual([block("aaa\nbbb", true)]);
+	const tool = "x".repeat(1600);
+	expect(splitBlocks([block(tool), block("tail", true)])).toEqual([block(`${tool}\ntail`, true)]);
 });
 
 test("the same content gets the same id in any file, and a different kind another id", () => {

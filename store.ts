@@ -5,9 +5,10 @@ import { endianness } from "node:os";
 import * as path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { ParsedChunk } from "./extract.ts";
 import { type Hit, isHexPrefix, tokenize } from "./lexical.ts";
 
-const STORE_VERSION = 1;
+const STORE_VERSION = 2;
 const BUSY_TIMEOUT_MS = 5000;
 export const SEARCH_IDLE_MS = 10 * 60 * 1000;
 const VECTOR_BLOCK_BYTES = 4 * 1024 * 1024;
@@ -15,25 +16,17 @@ const YIELD_AFTER_MS = 20;
 const LITTLE_ENDIAN = endianness() === "LE";
 const DB_FILE = "index.sqlite";
 const LEGACY_FILES = ["chunks.jsonl", "vectors.bin", "meta.json", "state.json"];
-const TALK = /(^|\n)(사용자|어시스턴트): /;
 
 export const storeDir = () => path.join(getAgentDir(), "cache", "session-search");
 export const databaseFile = (dir: string) => path.join(dir, DB_FILE);
 export const writerLockFile = (dir: string) => path.join(dir, "writer.lock");
 
-export interface ChunkRecord {
-	id: string;
+export type ChunkRecord = Omit<ParsedChunk, "hasDialogue"> & {
 	/** Absolute path of the session file the chunk was first found in. */
 	file: string;
-	entry: string;
-	ts: string;
 	cwd: string;
-	kind: "turn" | "compaction" | "branch_summary";
-	part: number;
-	parts: number;
-	head: string;
-	text: string;
-}
+};
+type ChunkInput = ChunkRecord & Pick<ParsedChunk, "hasDialogue">;
 
 export interface VectorModel {
 	model: string;
@@ -169,6 +162,9 @@ export function openForWrite(dir: string): StoreWriter {
 				db.exec(SCHEMA);
 				db.prepare("INSERT INTO metadata(singleton, identity) VALUES (1, ?)").run(randomUUID());
 			});
+		} else if (version === 1) {
+			// Reparse source files once to recover dialogue continuations that lacked a speaker prefix.
+			transaction(db, () => db.exec(`DELETE FROM files; PRAGMA user_version = ${STORE_VERSION}`));
 		} else if (version !== STORE_VERSION) {
 			throw new Error(`Unsupported session-search SQLite schema version: ${version}`);
 		}
@@ -184,6 +180,7 @@ export class StoreWriter {
 	private fileState: StatementSync;
 	private putFileState: StatementSync;
 	private putChunk: StatementSync;
+	private markEmbeddable: StatementSync;
 	private putFTS: StatementSync;
 	private missingVectors: StatementSync;
 	private getChunk: StatementSync;
@@ -195,6 +192,7 @@ export class StoreWriter {
 		this.fileState = db.prepare("SELECT 1 FROM files WHERE file = ? AND size = ? AND mtime_ms = ?");
 		this.putFileState = db.prepare(`INSERT INTO files VALUES (?, ?, ?) ON CONFLICT(file) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms`);
 		this.putChunk = db.prepare(`INSERT INTO chunks (${CHUNK_COLUMNS}, time_ms, embeddable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING seq`);
+		this.markEmbeddable = db.prepare("UPDATE chunks SET embeddable = 1 WHERE id = ? AND embeddable = 0");
 		this.putFTS = db.prepare("INSERT INTO chunks_fts(rowid, terms) VALUES (?, ?)");
 		this.missingVectors = db.prepare(`
 			SELECT seq FROM chunks
@@ -213,20 +211,38 @@ export class StoreWriter {
 		return !!this.fileState.get(file, size, mtimeMs);
 	}
 
-	/** A file's chunks, FTS postings and state become visible together, or not at all. */
-	saveSession(file: string, size: number, mtimeMs: number, records: ChunkRecord[]): number {
-		return transaction(this.db, () => {
-			let added = 0;
-			for (const r of records) {
-				const embeddable = r.kind !== "turn" || TALK.test(r.text);
-				const row = this.putChunk.get(r.id, r.file, r.entry, r.ts, r.cwd, r.kind, r.part, r.parts, r.head, r.text, Date.parse(r.ts) || 0, Number(embeddable));
-				if (!row) continue;
-				this.putFTS.run(row.seq as number, tokenize(r.text).map(ftsToken).join(" "));
-				added++;
-			}
-			this.putFileState.run(file, size, mtimeMs);
-			return added;
-		});
+	/** Save chunks and their FTS rows together. Only the last batch marks the file as indexed. */
+	async saveSession(
+		file: string,
+		size: number,
+		mtimeMs: number,
+		records: ChunkInput[],
+		opts: { pause?: () => Promise<void>; stop?: () => boolean } = {},
+	): Promise<{ added: number; complete: boolean }> {
+		let added = 0;
+		let i = 0;
+		while (!opts.stop?.()) {
+			const until = performance.now() + YIELD_AFTER_MS;
+			transaction(this.db, () => {
+				while (i < records.length) {
+					const r = records[i++];
+					const embeddable = r.kind !== "turn" || r.hasDialogue;
+					const row = this.putChunk.get(r.id, r.file, r.entry, r.ts, r.cwd, r.kind, r.part, r.parts, r.head, r.text, Date.parse(r.ts) || 0, Number(embeddable));
+					if (row) {
+						this.putFTS.run(row.seq as number, tokenize(r.text).map(ftsToken).join(" "));
+						added++;
+					} else if (embeddable) {
+						// The same text is searchable by meaning if any occurrence is eligible.
+						this.markEmbeddable.run(r.id);
+					}
+					if (performance.now() >= until) break;
+				}
+				if (i === records.length) this.putFileState.run(file, size, mtimeMs);
+			});
+			if (i === records.length) return { added, complete: true };
+			await (opts.pause ?? tick)();
+		}
+		return { added, complete: false };
 	}
 
 	pending(limit: number): number[] {
@@ -416,7 +432,7 @@ export class Store {
 				throw err;
 			}
 			// The file may already exist although its first writer has not yet committed the schema.
-			if (version !== STORE_VERSION) {
+			if (version !== 1 && version !== STORE_VERSION) {
 				endRead(db);
 				db = undefined;
 			}

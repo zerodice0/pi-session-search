@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { tokenize } from "../lexical.ts";
-import { type ChunkRecord, openForWrite, SEARCH_IDLE_MS, Store, type StoreWriter } from "../store.ts";
+import { databaseFile, openForWrite, SEARCH_IDLE_MS, Store, type StoreWriter } from "../store.ts";
 import { repo, tempRoot } from "./helpers.ts";
 
 let dir: string;
@@ -19,19 +19,20 @@ afterEach(() => {
 	}
 });
 
-const record = (id: string, text: string): ChunkRecord => ({
-	id, file: "/work/example.jsonl", entry: id, ts: "2026-01-01T00:00:00Z", cwd: "/work", kind: "turn", part: 0, parts: 1, head: "", text,
+type Input = Parameters<StoreWriter["saveSession"]>[3][number];
+const record = (id: string, text: string, hasDialogue = true): Input => ({
+	id, file: "/work/example.jsonl", entry: id, ts: "2026-01-01T00:00:00Z", cwd: "/work", kind: "turn", part: 0, parts: 1, head: "", text, hasDialogue,
 });
 const model = { model: "test/model", dim: 2, docFormat: "v1" };
 
-function seed(records: ChunkRecord[]) {
+async function seed(records: Input[]) {
 	writer = openForWrite(dir);
-	writer.saveSession("f", 1, 1, records);
+	await writer.saveSession("f", 1, 1, records);
 	return writer;
 }
 
-test("FTS keeps tokenizer tokens intact, matching accents and punctuation without MATCH syntax", () => {
-	seed([
+test("FTS keeps tokenizer tokens intact, matching accents and punctuation without MATCH syntax", async () => {
+	await seed([
 		record("exact", "사용자: café@package#label\\folder/file_name.ts"),
 		record("parts", "사용자: café package label folder file_name ts"),
 		record("unaccented", "사용자: cafe@package#label\\folder/file_name.ts"),
@@ -52,8 +53,8 @@ test("FTS keeps tokenizer tokens intact, matching accents and punctuation withou
 	}
 });
 
-test("FTS BM25 ranks a rare term first and matches only eligible hash prefixes", () => {
-	seed([
+test("FTS BM25 ranks a rare term first and matches only eligible hash prefixes", async () => {
+	await seed([
 		record("common", "서버에서 commit updated the server"),
 		record("rare", "서버에서 commit 3f9a1c7e2b4d5a6f7081920a3b4c5d6e7f8091a2 fixed the server"),
 		record("third", "server again and again"),
@@ -70,7 +71,7 @@ test("FTS BM25 ranks a rare term first and matches only eligible hash prefixes",
 	}
 });
 
-test("legacy files are removed by the writer and a failed transaction leaves no partial chunks or FTS rows", () => {
+test("legacy files are removed by the writer and a failed transaction leaves no partial chunks or FTS rows", async () => {
 	const legacy = ["chunks.jsonl", "vectors.bin", "meta.json", "state.json"];
 	for (const f of legacy) fs.writeFileSync(path.join(dir, f), "previous format");
 	const store = new Store(dir);
@@ -81,11 +82,16 @@ test("legacy files are removed by the writer and a failed transaction leaves no 
 	} finally {
 		empty.close();
 	}
-	const db = seed([record("good", "stable row")]);
+	const db = await seed([record("good", "stable row")]);
 	for (const f of legacy) expect(fs.existsSync(path.join(dir, f))).toBe(false);
 	const partial = record("partial", "do not commit this");
-	const broken = { ...record("bad", "unused"), text: undefined } as unknown as ChunkRecord;
-	expect(() => db.saveSession("broken", 2, 2, [partial, broken])).toThrow();
+	const broken = { ...record("bad", "unused"), text: undefined } as unknown as Input;
+	const clock = spyOn(performance, "now").mockReturnValue(0);
+	try {
+		await expect(db.saveSession("broken", 2, 2, [partial, broken])).rejects.toThrow();
+	} finally {
+		clock.mockRestore();
+	}
 	expect(db.indexed("broken", 2, 2)).toBe(false);
 	const reader = store.read();
 	try {
@@ -94,12 +100,77 @@ test("legacy files are removed by the writer and a failed transaction leaves no 
 	} finally {
 		reader.close();
 	}
-	expect(db.saveSession("fixed", 2, 2, [partial, record("good", "duplicate id")])).toBe(1);
+	expect(await db.saveSession("fixed", 2, 2, [partial, record("good", "duplicate id")])).toEqual({ added: 1, complete: true });
 	expect(db.indexed("fixed", 2, 2)).toBe(true);
 });
 
-test("an open read snapshot does not block another process's writer in WAL mode", () => {
-	seed([record("old", "사용자: first edition")]).close();
+test("a committed batch is searchable before file state is saved, and a retry skips it by id", async () => {
+	let db = await seed([]);
+	const store = new Store(dir);
+	const records = [record("first", "firstbatch"), record("second", "lastbatch")];
+	let stopped = false;
+	const clock = spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValueOnce(25);
+	try {
+		const result = await db.saveSession("f", 2, 2, records, {
+			stop: () => stopped,
+			pause: async () => {
+				stopped = true;
+				expect(db.indexed("f", 1, 1)).toBe(true);
+				expect(db.indexed("f", 2, 2)).toBe(false);
+				const reader = store.read();
+				try {
+					expect(reader.lexical(["firstbatch"], 10)).toHaveLength(1);
+					expect(reader.lexical(["lastbatch"], 10)).toHaveLength(0);
+				} finally {
+					reader.close();
+				}
+			},
+		});
+		expect(result).toEqual({ added: 1, complete: false });
+	} finally {
+		clock.mockRestore();
+	}
+	db.close();
+	writer = db = openForWrite(dir);
+	expect(db.indexed("f", 2, 2)).toBe(false);
+	expect(await db.saveSession("f", 2, 2, records)).toEqual({ added: 1, complete: true });
+	expect(db.indexed("f", 2, 2)).toBe(true);
+	const reader = store.read();
+	try {
+		expect(reader.lexical(["firstbatch", "lastbatch"], 10)).toHaveLength(2);
+	} finally {
+		reader.close();
+	}
+});
+
+test("a version-one index rechecks files and recovers missing candidates without duplicating chunks", async () => {
+	const original = record("first", "사용자: first part");
+	const continuation = record("second", "the conversation continues here", false);
+	let db = await seed([original, continuation]);
+	db.saveVectors(model, [{ seq: db.pending(1)[0], vector: new Float32Array([1, 0]) }]);
+	db.close();
+	const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+	const v1 = new DatabaseSync(databaseFile(dir));
+	try {
+		v1.exec("PRAGMA user_version = 1");
+	} finally {
+		v1.close();
+	}
+	writer = db = openForWrite(dir);
+	expect(db.indexed("f", 1, 1)).toBe(false);
+	expect(await db.saveSession("f", 1, 1, [original, { ...continuation, hasDialogue: true }])).toEqual({ added: 0, complete: true });
+	expect(db.pending(10).map((seq) => db.readRecord(seq).id)).toEqual([continuation.id]);
+	const reader = new Store(dir).read();
+	try {
+		expect(reader.vectorCount).toBe(1);
+		expect(reader.lexical(["continues"], 10)).toHaveLength(1);
+	} finally {
+		reader.close();
+	}
+});
+
+test("an open read snapshot does not block another process's writer in WAL mode", async () => {
+	(await seed([record("old", "사용자: first edition")])).close();
 	const store = new Store(dir);
 	const old = store.read();
 	try {
@@ -110,7 +181,7 @@ test("an open read snapshot does not block another process's writer in WAL mode"
 			try {
 				const [seq] = db.pending(1);
 				db.saveVectors(${JSON.stringify(model)}, [{ seq, vector: new Float32Array([1, 0]) }]);
-				db.saveSession("f", 2, 2, [${JSON.stringify(record("new", "사용자: revised edition"))}]);
+				await db.saveSession("f", 2, 2, [${JSON.stringify(record("new", "사용자: revised edition"))}]);
 			} finally {
 				db.close();
 			}
@@ -136,7 +207,7 @@ test("an open read snapshot does not block another process's writer in WAL mode"
 });
 
 test("same-count model changes invalidate the cached vector matrix without dropping word results", async () => {
-	const db = seed([record("one", "사용자: lasting text")]);
+	const db = await seed([record("one", "사용자: lasting text")]);
 	const [seq] = db.pending(1);
 	const x = new Float32Array([1, 0]);
 	const y = new Float32Array([0, 1]);
@@ -162,7 +233,7 @@ test("same-count model changes invalidate the cached vector matrix without dropp
 });
 
 test("a cached matrix adds new vectors even when their chunk ids precede cached vectors", async () => {
-	const db = seed([
+	const db = await seed([
 		record("older", "사용자: first"),
 		record("newer", "사용자: second"),
 	]);
@@ -187,7 +258,7 @@ test("a cached matrix adds new vectors even when their chunk ids precede cached 
 });
 
 test("only semantic search loads vectors; a word search postpones their eviction for ten minutes", async () => {
-	const db = seed([record("one", "사용자: lexical vector")]);
+	const db = await seed([record("one", "사용자: lexical vector")]);
 	const [seq] = db.pending(1);
 	db.saveVectors(model, [{ seq, vector: new Float32Array([1, 0]) }]);
 	const store = new Store(dir);

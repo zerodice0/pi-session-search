@@ -30,6 +30,8 @@ export interface ParsedChunk {
 	/** The opening of the user message, for pieces after the first. */
 	head: string;
 	text: string;
+	/** Whether any of the text came from a user or assistant message. */
+	hasDialogue: boolean;
 }
 
 export interface ParsedSession {
@@ -80,11 +82,13 @@ function firstLine(content: unknown): string {
 	return "";
 }
 
+type Block = Pick<ParsedChunk, "text" | "hasDialogue">;
+
 interface Turn {
 	entry: string;
 	ts: string;
 	head: string;
-	blocks: string[];
+	blocks: Block[];
 }
 
 interface Call {
@@ -94,30 +98,32 @@ interface Call {
 }
 
 /** Cut `blocks` into pieces of at most about `max` characters; blocks stay whole when they fit, else break at paragraph, line or space. */
-export function splitBlocks(blocks: string[], max = MAX_CHUNK_CHARS): string[] {
-	const units: string[] = [];
-	for (const block of blocks) {
-		let rest = block;
+export function splitBlocks(blocks: Block[], max = MAX_CHUNK_CHARS): Block[] {
+	const units: Block[] = [];
+	for (const { text, hasDialogue } of blocks) {
+		let rest = text;
 		while (rest.length > max) {
 			let cut = rest.lastIndexOf("\n\n", max);
 			if (cut < max / 2) cut = rest.lastIndexOf("\n", max);
 			if (cut < max / 2) cut = rest.lastIndexOf(" ", max);
 			if (cut < max / 2) cut = max;
-			units.push(rest.slice(0, cut).trim());
+			units.push({ text: rest.slice(0, cut).trim(), hasDialogue });
 			rest = rest.slice(cut).trim();
 		}
-		if (rest) units.push(rest);
+		if (rest) units.push({ text: rest, hasDialogue });
 	}
-	const pieces: string[] = [];
-	let cur = "";
+	const join = (a: Block, b: Block): Block => ({ text: `${a.text}\n${b.text}`, hasDialogue: a.hasDialogue || b.hasDialogue });
+	const pieces: Block[] = [];
+	let cur: Block | undefined;
 	for (const u of units) {
-		if (cur && cur.length + 1 + u.length > max) {
+		if (cur?.text && cur.text.length + 1 + u.text.length > max) {
 			pieces.push(cur);
 			cur = u;
-		} else cur = cur ? `${cur}\n${u}` : u;
+		} else cur = cur?.text ? join(cur, u) : u;
 	}
-	if (cur) {
-		if (pieces.length && cur.length < MIN_TAIL_CHARS && pieces[pieces.length - 1].length + 1 + cur.length <= max * 1.25) pieces[pieces.length - 1] += `\n${cur}`;
+	if (cur?.text) {
+		const prev = pieces.at(-1);
+		if (prev && cur.text.length < MIN_TAIL_CHARS && prev.text.length + 1 + cur.text.length <= max * 1.25) pieces[pieces.length - 1] = join(prev, cur);
 		else pieces.push(cur);
 	}
 	return pieces;
@@ -160,19 +166,19 @@ export class SessionParser {
 			if (typeof e.summary === "string" && e.summary.trim()) this.summaries.push({ kind: e.type, entry: e.id, ts, text: e.summary.trim() });
 		} else if (e.type === "message" && e.message && typeof e.message === "object") {
 			const m = e.message;
-			const into = (block: string) => {
-				if (turn) this.turns.get(turn)?.blocks.push(block);
+			const into = (text: string, hasDialogue = false) => {
+				if (turn) this.turns.get(turn)?.blocks.push({ text, hasDialogue });
 			};
 			switch (m.role) {
 				case "user": {
 					const text = textOf(m.content).trim();
 					turn = e.id;
-					this.turns.set(e.id, { entry: e.id, ts, head: clip(collapse(text), HEAD_CHARS), blocks: text ? [`사용자: ${text}`] : [] });
+					this.turns.set(e.id, { entry: e.id, ts, head: clip(collapse(text), HEAD_CHARS), blocks: text ? [{ text: `사용자: ${text}`, hasDialogue: true }] : [] });
 					break;
 				}
 				case "assistant": {
 					const text = textOf(m.content).trim();
-					if (text) into(`어시스턴트: ${text}`);
+					if (text) into(`어시스턴트: ${text}`, true);
 					if (Array.isArray(m.content))
 						for (const b of m.content)
 							if (b && b.type === "toolCall" && typeof b.id === "string") this.calls.set(b.id, { name: String(b.name ?? "tool"), summary: toolSummary(b.arguments), turn });
@@ -185,7 +191,7 @@ export class SessionParser {
 					const target = turn ?? call?.turn;
 					if (call && typeof m.toolCallId === "string") this.calls.delete(m.toolCallId);
 					const line = `[${name}] ${call?.summary ?? ""}${first ? `\n→ ${m.isError ? "오류: " : ""}${first}` : ""}`.trim();
-					if (target) this.turns.get(target)?.blocks.push(line);
+					if (target) this.turns.get(target)?.blocks.push({ text: line, hasDialogue: false });
 					turn = target;
 					break;
 				}
@@ -203,17 +209,17 @@ export class SessionParser {
 
 	finish(): ParsedSession {
 		// Calls that never got a result still say what the agent tried.
-		for (const call of this.calls.values()) if (call.turn) this.turns.get(call.turn)?.blocks.push(`[${call.name}] ${call.summary}`.trim());
+		for (const call of this.calls.values()) if (call.turn) this.turns.get(call.turn)?.blocks.push({ text: `[${call.name}] ${call.summary}`.trim(), hasDialogue: false });
 		this.calls.clear();
 		const chunks: ParsedChunk[] = [];
-		const add = (kind: ChunkKind, entry: string, ts: string, head: string, blocks: string[]) => {
-			const pieces = splitBlocks(blocks).filter((p) => p.length >= 8);
-			pieces.forEach((text, i) =>
-				chunks.push({ id: chunkId(kind, text), kind, entry, ts, part: i, parts: pieces.length, head: i > 0 ? head : "", text }),
+		const add = (kind: ChunkKind, entry: string, ts: string, head: string, blocks: Block[]) => {
+			const pieces = splitBlocks(blocks).filter((p) => p.text.length >= 8);
+			pieces.forEach(({ text, hasDialogue }, i) =>
+				chunks.push({ id: chunkId(kind, text), kind, entry, ts, part: i, parts: pieces.length, head: i > 0 ? head : "", text, hasDialogue }),
 			);
 		};
 		for (const t of this.turns.values()) add("turn", t.entry, t.ts, t.head, t.blocks);
-		for (const s of this.summaries) add(s.kind, s.entry, s.ts, "", [s.text]);
+		for (const s of this.summaries) add(s.kind, s.entry, s.ts, "", [{ text: s.text, hasDialogue: false }]);
 		return { sessionId: this.sessionId, cwd: this.cwd, chunks };
 	}
 }

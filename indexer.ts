@@ -2,7 +2,7 @@
  * Background indexing. One pi process per host at a time holds the writer lock and runs passes: scan the
  * session files for new or changed ones, append their new chunks, then embed chunks that have no vector yet
  * in requests of `EMBED_BATCH` documents so queries from other sessions are not held up. The work is spread
- * out (`duty`) and yields to the event loop, so it never blocks a tool call.
+ * out (`duty`) and yields to the event loop between batches.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -10,7 +10,7 @@ import * as readline from "node:readline";
 import type { EmbeddingApi } from "./embedding-link.ts";
 import { type LockFile, tryLockFile } from "./lockfile.ts";
 import { SessionParser } from "./extract.ts";
-import { type ChunkRecord, openForWrite, type StoreWriter, writerLockFile } from "./store.ts";
+import { openForWrite, type StoreWriter, writerLockFile } from "./store.ts";
 
 /** Documents per embedding request. Small, so a query from another session waits for at most one of them. */
 export const EMBED_BATCH = 2;
@@ -143,11 +143,16 @@ export async function indexSessions(store: StoreWriter, sessionsDir: string, opt
 			continue; // unreadable now; tried again next pass
 		}
 		const parsed = parser.finish();
-		const records: ChunkRecord[] = parsed.chunks.map((c) => ({ ...c, file: f.file, cwd: parsed.cwd ?? "" }));
-		result.added += store.saveSession(f.file, f.size, f.mtimeMs, records);
+		const records = parsed.chunks.map((c) => ({ ...c, file: f.file, cwd: parsed.cwd ?? "" }));
+		const pause = () => {
+			opts.touch?.();
+			return throttle.pause();
+		};
+		const saved = await store.saveSession(f.file, f.size, f.mtimeMs, records, { pause, stop: opts.stop });
+		result.added += saved.added;
+		if (!saved.complete) break;
 		result.parsed++;
-		opts.touch?.();
-		await throttle.pause();
+		await pause();
 	}
 	return result;
 }

@@ -110,6 +110,17 @@ test("a file that cannot be a session is remembered and not read again", async (
 	expect((await indexSessions(store, sessions, { duty: 1 })).parsed).toBe(0);
 });
 
+test("every piece of a long answer is pending even without a speaker prefix", async () => {
+	const answer = Array.from({ length: 6 }, (_, i) => `Paragraph ${i}: ${"continuation ".repeat(70)}`).join("\n\n");
+	writeSession(agent, "--proj--", "long.jsonl", simple("long", "Explain the process", answer));
+	const store = opened();
+	const { added } = await indexSessions(store, sessions, { duty: 1 });
+	const records = store.pending(100).map((seq) => store.readRecord(seq));
+	expect(added).toBeGreaterThan(2);
+	expect(records).toHaveLength(added);
+	expect(records.some((r) => r.part > 0 && r.text.startsWith("Paragraph"))).toBe(true);
+});
+
 test("documents are embedded two at a time and tool-only pieces are still searchable without vectors", async () => {
 	const fake = fakeApi();
 	// The first piece of this turn holds the conversation; the second holds only tool lines.
