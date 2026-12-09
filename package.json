@@ -6,7 +6,7 @@
   "description": "Search earlier pi sessions by meaning and by word (session_search)",
   "license": "MIT",
   "pi": { "extensions": ["./index.ts"] },
-  "scripts": { "typecheck": "tsc --noEmit -p .", "test": "bun test" },
+  "scripts": { "typecheck": "tsc --noEmit -p .", "test": "bun test", "smoke:node": "node scripts/node-smoke.ts" },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"

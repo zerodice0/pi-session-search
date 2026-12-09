@@ -57,6 +57,7 @@ pi-session-search는 이전 pi 세션의 대화를 뜻으로도, 단어로도 �
 npm install
 npm run typecheck   # tsc
 bun test            # tests/*.test.ts
+npm run smoke:node  # Node에서 FTS5, 읽기 전용 연결, SQLite 경고 확인
 pi -ne -e ./index.ts   # 이 확장만 불러와서 실행
 ```
 
