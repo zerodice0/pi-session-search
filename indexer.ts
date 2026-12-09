@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import type { EmbeddingApi } from "./embedding-link.ts";
-import { indexInChild, type WorkerReport } from "./index-client.ts";
+import { indexInChild, type WorkerReport, workerLaunch } from "./index-client.ts";
 import { measureProcess } from "./pass-metrics.ts";
 import { SessionParser } from "./extract.ts";
 import { ARTIFACTS_DIR, hasSessionRootRequests, teamSessionRoots } from "./session-roots.ts";
@@ -273,15 +273,19 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 			}
 			return false;
 		}));
-		if (needsIndex) {
+		const launch = needsIndex ? workerLaunch() : undefined;
+		if (launch) {
 			const controller = opts.stop ? new AbortController() : undefined;
 			const checkStop = controller && setInterval(() => { if (stop()) controller.abort(); }, 50);
 			try {
 				const signal = controller && opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller?.signal ?? opts.signal;
-				summary.child = await indexInChild({ dir, agentDir, roots, owner: lock.owner, duty: opts.duty, settleMs: opts.settleMs, now: opts.now?.() }, { signal, timeoutMs: opts.childTimeoutMs, entry: opts.childEntry });
+				summary.child = await indexInChild(launch, { dir, agentDir, roots, owner: lock.owner, duty: opts.duty, settleMs: opts.settleMs, now: opts.now?.() }, { signal, timeoutMs: opts.childTimeoutMs, entry: opts.childEntry });
 			} finally { clearInterval(checkStop); }
 			summary.index = summary.child.index;
 			if (summary.child.reason && summary.child.reason !== "stopped") summary.error = summary.child.reason;
+		} else if (needsIndex) {
+			store = openForWrite(dir);
+			summary.index = await indexSessions(store, sessionsDir, { ...opts, roots, stop });
 		} else if (!api || !withIndexState(dir, (state) => {
 			if (!state || state.hasPendingVectors()) return !!state;
 			const have = state.modelInfo();
@@ -291,7 +295,7 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 		})) {
 			return summary;
 		}
-		store = openForWrite(dir);
+		store ??= openForWrite(dir);
 		if (!summary.child?.reason && !opts.skipEmbedding) {
 			for (let round = 0; round < (opts.rounds ?? 1000) && !stop(); round++) {
 				const emb = await embedPending(store, { ...opts, stop, touch: () => { lock.touch(); opts.touch?.(); } });

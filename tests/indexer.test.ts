@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { EMBED_BATCH, embedPending, indexSessions, listSessionFiles, runPass, tryWriterLock } from "../indexer.ts";
 import { databaseFile, openForWrite, readPasses, Store, storeFor, StoreWriter, writerLockFile } from "../store.ts";
+import { workerLaunch } from "../index-client.ts";
 import { tryChildLock } from "../writer-lock.ts";
 import { storeDir } from "../agent-dir.ts";
 import { fakeApi } from "./fake-embedding-api.ts";
@@ -320,4 +321,31 @@ test("pass history keeps only the most recent 500 rows", () => {
 	expect(rows).toHaveLength(500);
 	expect(rows[0].started_at_ms).toBe(506);
 	expect(rows.at(-1)?.started_at_ms).toBe(7);
+});
+
+
+test("only known TypeScript runtimes can launch a worker", () => {
+	const node = { executable: "/bin/node", release: "node", node: "22.19.0" };
+	const bun = { ...node, executable: "/bin/bun", bun: "1.4.3" };
+	expect(workerLaunch(node)).toEqual({ executable: node.executable });
+	expect(workerLaunch({ ...node, node: "22.18.0" })).toBeUndefined();
+	expect(workerLaunch({ ...node, standalone: true })).toBeUndefined();
+	expect(workerLaunch({ ...node, executable: "/bin/unknown" })).toBeUndefined();
+	expect(workerLaunch(bun)).toEqual({ executable: bun.executable, asBun: true });
+	expect(workerLaunch({ ...bun, executable: "/bin/pi", entry: "/$bunfs/root/pi" })).toBeUndefined();
+	expect(workerLaunch({ ...bun, entry: "/$bunfs/root/pi" })).toBeUndefined();
+	expect(workerLaunch({ ...bun, entry: "B:/~BUN/root/pi" })).toBeUndefined();
+});
+
+test("an application executable indexes locally without trying to spawn a worker", async () => {
+	writeSession(agent, "project", "a.jsonl", simple("a", "synthetic question", "synthetic reply"));
+	const descriptor = Object.getOwnPropertyDescriptor(process, "execPath")!;
+	Object.defineProperty(process, "execPath", { ...descriptor, value: path.join(agent, "pi") });
+	try {
+		const pass = await runPass(dir, sessions, { duty: 1 });
+		expect(pass.error).toBeUndefined();
+		expect(pass.index?.parsed).toBe(1);
+		expect(pass.child).toBeUndefined();
+		expect(readPasses(dir)[0].child_rss_peak_bytes).toBeNull();
+	} finally { Object.defineProperty(process, "execPath", descriptor); }
 });
