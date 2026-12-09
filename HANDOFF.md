@@ -40,7 +40,7 @@
 - 완료 조건의 검증 질의(의미 질의 2개, 정확 일치 질의 2개, 잘못된 url일 때의 단어 검색)는 실제 데이터로 돌리지 못했습니다. 다만 `18765`와 `embedding.ts`를 단어 검색으로 돌려 본 결과 관련 세션이 상위에 나왔고(벡터가 없던 상태), 잘못된 url 동작은 단위 테스트만 통과했습니다.
 - `pi -e <경로>`나 `pi --mode rpc --no-session`으로 실제 pi에 불러 보는 검증을 하지 않았습니다. `typebox`와 `@earendil-works/pi-coding-agent`의 실제 로드 여부는 미확인입니다.
 - 질의 지연 측정(하이브리드)은 못 했습니다.
-- GitHub에는 첫 커밋(LICENSE, .gitignore)만 올라가 있었고, 이 작업의 코드 push는 rogallyx 체크아웃에서 따로 합니다(보고서 참고).
+- GitHub 저장소(`zerodice0/pi-session-search`, public)는 이미 만들었고, 이 문서가 든 커밋까지 rogallyx 체크아웃에서 push했습니다. 이후 커밋은 rogallyx 체크아웃에서 `git push origin main`으로 올립니다.
 - 의미 검색 점수에 최소 코사인 기준을 두지 않았습니다(실제 데이터를 보고 정할 일).
 
 ## 측정한 수치 (이 MacBook, 실제 세션, 2026-12-09)
