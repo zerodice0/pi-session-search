@@ -202,6 +202,33 @@ export function openForWrite(dir: string): StoreWriter {
 	}
 }
 
+/** A cheap read-only view of stored file state, not chunk text or vectors. */
+export function withIndexState<T>(dir: string, check: (state?: {
+	roots: string[];
+	indexed(file: string, size: number, mtimeMs: number): boolean;
+	hasPendingVectors(): boolean;
+	modelInfo(): VectorModel | undefined;
+}) => T): T {
+	const file = databaseFile(dir);
+	if (!fs.existsSync(file)) return check();
+	const db = connect(file, true);
+	try {
+		const version = schemaVersion(db);
+		if (version === 0 || version === 1) return check();
+		if (version > STORE_VERSION) throw new Error(`Unsupported session-search SQLite schema version: ${version}`);
+		const fileState = db.prepare("SELECT 1 FROM files WHERE file = ? AND size = ? AND mtime_ms = ?");
+		return check({
+			roots: version >= 3 ? db.prepare("SELECT dir FROM session_roots").all().map((row) => row.dir as string) : [],
+			indexed: (file, size, mtimeMs) => !!fileState.get(file, size, mtimeMs),
+			hasPendingVectors: () => !!db.prepare(`SELECT 1 FROM chunks WHERE embeddable = 1
+				AND NOT EXISTS (SELECT 1 FROM vectors WHERE vectors.seq = chunks.seq) LIMIT 1`).get(),
+			modelInfo: () => vectorMeta(db).info,
+		});
+	} finally {
+		db.close();
+	}
+}
+
 export class StoreWriter {
 	private db: DatabaseSync;
 	private dir: string;

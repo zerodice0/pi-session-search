@@ -26,8 +26,8 @@ export default function (pi: ExtensionAPI) {
 	/** Looked up again for every search and every embedding batch, so a reloaded provider is found. */
 	const embedding = () => connectEmbedding(pi);
 
-	pi.on("session_start", (_event, ctx) => {
-		background?.stop();
+	pi.on("session_start", async (_event, ctx) => {
+		await background?.stop();
 		background = undefined;
 		if (child) return;
 		const agentDir = getAgentDir();
@@ -39,11 +39,11 @@ export default function (pi: ExtensionAPI) {
 			// A missing session manager or unavailable cache must not prevent pi from starting.
 		}
 		const delay = Number(process.env.PI_SESSION_SEARCH_START_DELAY_MS);
-		background = createBackground({ dir, sessionsDir: path.join(agentDir, "sessions"), startDelayMs: Number.isFinite(delay) && delay >= 0 && process.env.PI_SESSION_SEARCH_START_DELAY_MS ? delay : undefined, embedding });
+		background = createBackground({ dir, agentDir, sessionsDir: path.join(agentDir, "sessions"), startDelayMs: Number.isFinite(delay) && delay >= 0 && process.env.PI_SESSION_SEARCH_START_DELAY_MS ? delay : undefined, embedding });
 		background.start();
 	});
-	pi.on("session_shutdown", () => {
-		background?.stop();
+	pi.on("session_shutdown", async () => {
+		await background?.stop();
 		background = undefined;
 	});
 

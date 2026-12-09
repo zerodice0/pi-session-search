@@ -5,8 +5,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { embedPending, indexSessions, runPass, tryWriterLock } from "../indexer.ts";
-import { databaseFile, openForWrite, storeFor } from "../store.ts";
+import { runPass } from "../indexer.ts";
+import { databaseFile, storeFor } from "../store.ts";
 import { storeDir } from "../agent-dir.ts";
 import { loadEmbeddingApi } from "./embedding-api.ts";
 
@@ -30,34 +30,18 @@ const counts = () => {
 };
 
 log("starting pass");
-if (flag("--no-embed") || flag("--embed-only")) {
-	const lock = tryWriterLock(dir);
-	if (!lock) throw new Error("another process holds the writer lock");
-	try {
-		const writer = openForWrite(dir);
-		try {
-			const opts = { duty: 1, touch: () => lock.touch() };
-			if (!flag("--embed-only")) {
-				log(`indexed: ${JSON.stringify(await indexSessions(writer, sessions, opts))}`);
-			} else {
-				const timer = setInterval(() => log(`progress: ${JSON.stringify(counts())}`), 15_000);
-				try {
-					const e = await embedPending(writer, { ...opts, budgetMs: budgetMs ?? 3600_000, embedding });
-					log(`embedded: ${JSON.stringify(e)} ${JSON.stringify(counts())}`);
-				} finally {
-					clearInterval(timer);
-				}
-			}
-		} finally {
-			writer.close();
-		}
-	} finally {
-		lock.release();
-	}
-} else {
-	const r = await runPass(dir, sessions, { duty: 1, embedding });
+const embedOnly = flag("--embed-only") && !flag("--no-embed");
+const timer = embedOnly ? setInterval(() => log(`progress: ${JSON.stringify(counts())}`), 15_000) : undefined;
+try {
+	const r = await runPass(dir, sessions, {
+		duty: 1, embedding, skipIndex: embedOnly, skipEmbedding: flag("--no-embed"),
+		budgetMs: embedOnly ? budgetMs ?? 3600_000 : budgetMs,
+		rounds: embedOnly ? 1 : undefined,
+	});
 	log(`pass: ${JSON.stringify(r)}`);
-	if (r.error) process.exitCode = 1;
+	if (!r.locked || r.error) process.exitCode = 1;
+} finally {
+	clearInterval(timer);
 }
 log("writer closed");
 const db = databaseFile(dir);

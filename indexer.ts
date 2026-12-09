@@ -8,11 +8,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import type { EmbeddingApi } from "./embedding-link.ts";
-import { type LockFile, tryLockFile } from "./lockfile.ts";
+import { indexInChild, type WorkerReport } from "./index-client.ts";
 import { measureProcess } from "./pass-metrics.ts";
 import { SessionParser } from "./extract.ts";
-import { ARTIFACTS_DIR, teamSessionRoots } from "./session-roots.ts";
-import { openForWrite, type StoreWriter, writerLockFile } from "./store.ts";
+import { ARTIFACTS_DIR, hasSessionRootRequests, teamSessionRoots } from "./session-roots.ts";
+import { openForWrite, type StoreWriter, withIndexState } from "./store.ts";
+import { tryWriterLock } from "./writer-lock.ts";
+export { tryWriterLock } from "./writer-lock.ts";
 
 /** Documents per embedding request. Small, so a query from another session waits for at most one of them. */
 export const EMBED_BATCH = 2;
@@ -22,10 +24,6 @@ export const SETTLE_MS = 2 * 60 * 1000;
 const PAUSE_BETWEEN_EMBEDS_MS = 40;
 /** Look up a bounded page of ids at a time, but read only the current batch's text. */
 const PENDING_PAGE = 400;
-/** A writer lock whose pid cannot be read is left alone this long: its creator may not have written the pid yet. */
-const LOCK_PID_GRACE_MS = 5000;
-/** A writer lock that has not been touched for this long is taken over. */
-const LOCK_STALE_MS = 2 * 60 * 1000;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export interface SessionFile {
@@ -82,6 +80,10 @@ class Throttle {
 }
 
 export interface PassOptions {
+	signal?: AbortSignal;
+	agentDir?: string;
+	roots?: string[];
+	onIndexProgress?: (result: IndexResult) => void;
 	/** Share of the time spent working, 0 < duty ≤ 1. Default 0.3. */
 	duty?: number;
 	/** Checked often; returns true to end the pass early. */
@@ -121,7 +123,7 @@ export async function indexSessions(store: StoreWriter, sessionsDir: string, opt
 	const now = opts.now ?? Date.now;
 	const settle = opts.settleMs ?? SETTLE_MS;
 	const throttle = new Throttle(opts.duty ?? 0.3);
-	const builtIn = new Set([sessionsDir, ...teamSessionRoots(path.dirname(sessionsDir))]);
+	const builtIn = new Set(opts.roots ?? [sessionsDir, ...teamSessionRoots(opts.agentDir ?? path.dirname(sessionsDir))]);
 	const files = new Map<string, SessionFile>();
 	for (const root of new Set([...builtIn, ...store.additionalSessionRoots()])) {
 		for (const f of listSessionFiles(root, builtIn.has(root))) files.set(f.file, f);
@@ -137,16 +139,20 @@ export async function indexSessions(store: StoreWriter, sessionsDir: string, opt
 			continue;
 		}
 		const parser = new SessionParser();
+		const input = fs.createReadStream(f.file, { encoding: "utf8", highWaterMark: 1 << 20 });
 		try {
-			const rl = readline.createInterface({ input: fs.createReadStream(f.file, { encoding: "utf8", highWaterMark: 1 << 20 }), crlfDelay: Infinity });
+			const rl = readline.createInterface({ input, crlfDelay: Infinity });
 			let n = 0;
 			for await (const line of rl) {
 				parser.feed(line);
-				if ((++n & 31) === 0) await throttle.maybePause();
+				if ((++n & 31) === 0) {
+					if (opts.stop?.()) return result;
+					await throttle.maybePause(20);
+				}
 			}
 		} catch {
 			continue; // unreadable now; tried again next pass
-		}
+		} finally { input.destroy(); }
 		const parsed = parser.finish();
 		const records = parsed.chunks.map((c) => ({ ...c, file: f.file, cwd: parsed.cwd ?? "" }));
 		const pause = () => {
@@ -155,11 +161,24 @@ export async function indexSessions(store: StoreWriter, sessionsDir: string, opt
 		};
 		const saved = await store.saveSession(f.file, f.size, f.mtimeMs, records, { pause, stop: opts.stop });
 		result.added += saved.added;
+		if (saved.complete) result.parsed++;
+		opts.onIndexProgress?.(result);
 		if (!saved.complete) break;
-		result.parsed++;
 		await pause();
 	}
 	return result;
+}
+
+async function untilAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+	if (!signal) return work;
+	if (signal.aborted) return undefined;
+	let abort: () => void = () => {};
+	const cancelled = new Promise<undefined>((resolve) => {
+		abort = () => resolve(undefined);
+		signal.addEventListener("abort", abort, { once: true });
+	});
+	try { return await Promise.race([work, cancelled]); }
+	finally { signal.removeEventListener("abort", abort); }
 }
 
 export interface EmbedResultSummary {
@@ -178,6 +197,7 @@ export async function embedPending(store: StoreWriter, opts: PassOptions & { bud
 	const throttle = new Throttle(opts.duty ?? 0.3);
 	let embedded = 0;
 	for (;;) {
+		if (opts.stop?.()) return { embedded, stopped: "stopped", more: true };
 		let todo = store.pending(PENDING_PAGE);
 		if (!todo.length) {
 			// A query may already have found a model change even when there are no new chunks.
@@ -193,7 +213,7 @@ export async function embedPending(store: StoreWriter, opts: PassOptions & { bud
 		let reset = false;
 		for (let i = 0; i < todo.length; i += EMBED_BATCH) {
 			if (opts.stop?.()) return { embedded, stopped: "stopped", more: true };
-			if (Date.now() > deadline) return { embedded, stopped: "embedding budget reached", more: true };
+			if (Date.now() > deadline) return { embedded, more: true };
 			const api = resolveEmbedding(opts.embedding);
 			if (!api) return { embedded, stopped: "embedding extension not found", more: true };
 			const seqs = todo.slice(i, i + EMBED_BATCH);
@@ -201,7 +221,8 @@ export async function embedPending(store: StoreWriter, opts: PassOptions & { bud
 				const r = store.readRecord(seq);
 				return { title: oneLine(r.head || (r.kind === "turn" ? r.text : "요약"), 80), text: r.text };
 			});
-			const r = await api.embedDocuments(docs, { timeoutMs: EMBED_TIMEOUT_MS, batch: EMBED_BATCH }).catch(() => undefined);
+			const r = await untilAbort(api.embedDocuments(docs, { timeoutMs: EMBED_TIMEOUT_MS, batch: EMBED_BATCH }).catch(() => undefined), opts.signal);
+			if (opts.stop?.()) return { embedded, stopped: "stopped", more: true };
 			if (!r || r.vectors.length !== docs.length || r.vectors.some((v) => v.length !== r.info.dim)) {
 				return { embedded, stopped: "embedding server unavailable", more: true };
 			}
@@ -216,67 +237,79 @@ export async function embedPending(store: StoreWriter, opts: PassOptions & { bud
 	}
 }
 
-const alive = (pid: number) => {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (e: any) {
-		return e?.code === "EPERM";
-	}
-};
-
-/** Take the right to write the index, or return undefined when another live process holds it. */
-export function tryWriterLock(dir: string): LockFile | undefined {
-	try {
-		return tryLockFile(writerLockFile(dir), ({ pid, ageMs }) => (pid === undefined ? ageMs > LOCK_PID_GRACE_MS : !(alive(pid) && ageMs < LOCK_STALE_MS)));
-	} catch {
-		return undefined;
-	}
-}
-
 export interface PassSummary {
 	locked: boolean;
 	index?: IndexResult;
 	embed?: EmbedResultSummary;
+	child?: WorkerReport;
 	error?: string;
 }
 
-/**
- * One locked pass: index changed session files, then embed vectors, repeating while the backlog lasts and
- * the embedding server answers. Returns `locked: false` at once when another process holds the lock. Never throws.
- */
-export async function runPass(dir: string, sessionsDir: string, opts: PassOptions & { rounds?: number; budgetMs?: number } = {}): Promise<PassSummary> {
+/** One locked pass. Cheap, read-only checks avoid spawning a worker for an unchanged index. */
+export async function runPass(dir: string, sessionsDir: string, opts: PassOptions & { rounds?: number; budgetMs?: number; childTimeoutMs?: number; childEntry?: string; skipIndex?: boolean; skipEmbedding?: boolean } = {}): Promise<PassSummary> {
 	const lock = tryWriterLock(dir);
 	if (!lock) return { locked: false };
 	const summary: PassSummary = { locked: true };
-	let store: StoreWriter | undefined;
 	const startedAtMs = Date.now();
 	const started = performance.now();
 	const measure = measureProcess();
+	// Older clients still consider an untouched writer lock stale after two minutes.
+	const heartbeat = setInterval(() => lock.touch(), 10_000);
+	heartbeat.unref();
+	const stop = () => !!(opts.signal?.aborted || opts.stop?.());
+	let store: StoreWriter | undefined;
 	try {
+		// Let a tool call that kicked the background pass continue before walking directories.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		if (stop()) return summary;
+		const agentDir = opts.agentDir ?? path.dirname(sessionsDir);
+		const roots = opts.roots ?? [sessionsDir, ...teamSessionRoots(agentDir)];
+		const builtIn = new Set(roots);
+		const now = (opts.now ?? Date.now)();
+		const api = opts.skipEmbedding ? undefined : resolveEmbedding(opts.embedding);
+		const needsIndex = !opts.skipIndex && (hasSessionRootRequests(dir) || withIndexState(dir, (state) => {
+			for (const root of new Set([...roots, ...(state?.roots ?? [])])) {
+				if (listSessionFiles(root, builtIn.has(root)).some((f) => now - f.mtimeMs >= (opts.settleMs ?? SETTLE_MS) && !state?.indexed(f.file, f.size, f.mtimeMs))) return true;
+			}
+			return false;
+		}));
+		if (needsIndex) {
+			const controller = opts.stop ? new AbortController() : undefined;
+			const checkStop = controller && setInterval(() => { if (stop()) controller.abort(); }, 50);
+			try {
+				const signal = controller && opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller?.signal ?? opts.signal;
+				summary.child = await indexInChild({ dir, agentDir, roots, owner: lock.owner, duty: opts.duty, settleMs: opts.settleMs, now: opts.now?.() }, { signal, timeoutMs: opts.childTimeoutMs, entry: opts.childEntry });
+			} finally { clearInterval(checkStop); }
+			summary.index = summary.child.index;
+			if (summary.child.reason && summary.child.reason !== "stopped") summary.error = summary.child.reason;
+		} else if (!api || !withIndexState(dir, (state) => {
+			if (!state || state.hasPendingVectors()) return !!state;
+			const have = state.modelInfo();
+			const status = have && api.status();
+			const info = status?.state === "ok" ? status.info : undefined;
+			return !!(have && info && (have.model !== info.model || have.dim !== info.dim || have.docFormat !== info.docFormat));
+		})) {
+			return summary;
+		}
 		store = openForWrite(dir);
-		const touch = () => {
-			lock.touch();
-			opts.touch?.();
-		};
-		const o = { ...opts, touch };
-		for (let round = 0; round < (opts.rounds ?? 1000) && !opts.stop?.(); round++) {
-			const idx = await indexSessions(store, sessionsDir, o);
-			summary.index = summary.index ? { ...idx, parsed: summary.index.parsed + idx.parsed, added: summary.index.added + idx.added } : idx;
-			const emb = await embedPending(store, o);
-			summary.embed = { ...emb, embedded: (summary.embed?.embedded ?? 0) + emb.embedded };
-			if ((emb.stopped && emb.stopped !== "embedding budget reached") || !emb.more) break;
+		if (!summary.child?.reason && !opts.skipEmbedding) {
+			for (let round = 0; round < (opts.rounds ?? 1000) && !stop(); round++) {
+				const emb = await embedPending(store, { ...opts, stop, touch: () => { lock.touch(); opts.touch?.(); } });
+				summary.embed = { ...emb, embedded: (summary.embed?.embedded ?? 0) + emb.embedded };
+				if (emb.stopped || !emb.more) break;
+			}
 		}
 	} catch (e) {
 		summary.error = e instanceof Error ? e.message : String(e);
 	} finally {
+		clearInterval(heartbeat);
 		try {
 			const metrics = measure.stop();
 			store?.recordPass({
-				...metrics, startedAtMs, durationMs: performance.now() - started,
+				...metrics, child: summary.child?.metrics, startedAtMs, durationMs: performance.now() - started,
 				filesProcessed: summary.index?.parsed ?? 0, chunksAdded: summary.index?.added ?? 0,
 				vectorsAdded: summary.embed?.embedded ?? 0,
-				endReason: summary.error ? "error" : opts.stop?.() ? "stopped" : summary.embed?.stopped ?? (summary.embed?.more ? "round limit reached" : "completed"),
+				endReason: summary.child?.reason ?? (summary.error ? "error" : stop() ? "stopped" : summary.embed?.stopped ?? (summary.embed?.more ? "round limit reached" : "completed")),
 			});
 		} catch (e) {
 			summary.error ??= e instanceof Error ? e.message : String(e);
@@ -286,11 +319,7 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 		} catch (e) {
 			summary.error ??= e instanceof Error ? e.message : String(e);
 		} finally {
-			try {
-				lock.release();
-			} catch (e) {
-				summary.error ??= e instanceof Error ? e.message : String(e);
-			}
+			try { lock.release(); } catch (e) { summary.error ??= e instanceof Error ? e.message : String(e); }
 		}
 	}
 	return summary;
@@ -298,7 +327,7 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 
 export interface Background {
 	start(): void;
-	stop(): void;
+	stop(): Promise<void>;
 	/** Run a pass soon unless one is running or has run very recently. */
 	kick(): void;
 	readonly running: boolean;
@@ -309,22 +338,22 @@ export interface Background {
  * lets one of them work at a time, and the others find it taken and try again later, so the work moves on
  * when the process that held it exits.
  */
-export function createBackground(opts: { dir: string; sessionsDir: string; intervalMs?: number; startDelayMs?: number; duty?: number; embedding?: EmbeddingSource }): Background {
+export function createBackground(opts: { dir: string; agentDir?: string; sessionsDir: string; intervalMs?: number; startDelayMs?: number; duty?: number; embedding?: EmbeddingSource }): Background {
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let first: ReturnType<typeof setTimeout> | undefined;
 	let stopped = false;
-	let running = false;
+	let active: Promise<void> | undefined;
+	let controller: AbortController | undefined;
 	let lastEnd = 0;
 	const interval = opts.intervalMs ?? 2 * 60 * 1000;
-	const pass = async () => {
-		if (running || stopped) return;
-		running = true;
-		try {
-			await runPass(opts.dir, opts.sessionsDir, { duty: opts.duty, stop: () => stopped, embedding: opts.embedding });
-		} finally {
-			running = false;
+	const pass = () => {
+		if (active || stopped) return;
+		controller = new AbortController();
+		active = runPass(opts.dir, opts.sessionsDir, { ...opts, signal: controller.signal }).then(() => {}).finally(() => {
+			active = undefined;
+			controller = undefined;
 			lastEnd = Date.now();
-		}
+		});
 	};
 	return {
 		start() {
@@ -334,16 +363,18 @@ export function createBackground(opts: { dir: string; sessionsDir: string; inter
 			timer = setInterval(() => void pass(), interval);
 			timer.unref?.();
 		},
-		stop() {
+		async stop() {
 			stopped = true;
 			if (first) clearTimeout(first);
 			if (timer) clearInterval(timer);
+			controller?.abort();
+			await active;
 		},
 		kick() {
-			if (!running && !stopped && Date.now() - lastEnd > interval / 2) void pass();
+			if (!active && !stopped && Date.now() - lastEnd > interval / 2) void pass();
 		},
 		get running() {
-			return running;
+			return !!active;
 		},
 	};
 }

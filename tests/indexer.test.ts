@@ -4,7 +4,8 @@ import { test, expect, beforeAll, afterAll, beforeEach, afterEach, spyOn } from 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { EMBED_BATCH, embedPending, indexSessions, listSessionFiles, runPass, tryWriterLock } from "../indexer.ts";
-import { databaseFile, openForWrite, Store, storeFor, StoreWriter, writerLockFile } from "../store.ts";
+import { databaseFile, openForWrite, readPasses, Store, storeFor, StoreWriter, writerLockFile } from "../store.ts";
+import { tryChildLock } from "../writer-lock.ts";
 import { storeDir } from "../agent-dir.ts";
 import { fakeApi } from "./fake-embedding-api.ts";
 import { assistant, header, tempRoot, user, writeSession, jsonl } from "./helpers.ts";
@@ -227,4 +228,79 @@ test("only one process writes: a second pass finds the lock taken, a dead holder
 	// A lock whose pid is not running.
 	fs.writeFileSync(writerLockFile(dir), "999999\ntoken\n");
 	expect((await runPass(dir, sessions, { duty: 1 })).locked).toBe(true);
+});
+
+
+test("only settled changes or root requests spawn an indexing child; embedding writes stay in the parent", async () => {
+	const file = writeSession(agent, "project", "a.jsonl", simple("a", "synthetic question", "synthetic reply"), 1000);
+	expect((await runPass(dir, sessions)).child).toBeUndefined();
+	expect(readPasses(dir)).toEqual([]);
+	fs.utimesSync(file, 1, 1);
+	const lock = tryWriterLock(dir)!;
+	try { expect(await runPass(dir, sessions)).toEqual({ locked: false }); }
+	finally { lock.release(); }
+	const api = fakeApi().api;
+	const embed = spyOn(api, "embedDocuments");
+	const result = await runPass(dir, sessions, { duty: 1, embedding: api });
+	expect(result.error).toBeUndefined();
+	expect(result.child?.metrics?.rssPeakBytes).toBeGreaterThan(0);
+	expect(embed).toHaveBeenCalledTimes(1);
+	const [stats] = readPasses(dir);
+	expect(stats).toMatchObject({ files_processed: 1, chunks_added: 1, vectors_added: 1, end_reason: "completed" });
+	for (const field of ["started_at_ms", "duration_ms", "rss_start_bytes", "rss_end_bytes", "rss_peak_bytes", "db_bytes", "child_rss_peak_bytes"]) expect(Number(stats[field])).toBeGreaterThan(0);
+	expect(Number(stats.max_loop_delay_ms)).toBeGreaterThanOrEqual(0);
+	expect((await runPass(dir, sessions, { embedding: api })).child).toBeUndefined();
+	expect(readPasses(dir)).toHaveLength(1);
+});
+
+test("a child guard prevents a new writer if the parent loses the main lock", () => {
+	const parent = tryWriterLock(dir)!;
+	const guard = tryChildLock(dir, parent.owner)!;
+	expect(guard).toBeDefined();
+	parent.release();
+	try { expect(tryWriterLock(dir)).toBeUndefined(); }
+	finally { guard.release(); }
+	const next = tryWriterLock(dir);
+	expect(next).toBeDefined();
+	next?.release();
+	expect(tryChildLock(dir, parent.owner)).toBeUndefined();
+});
+
+test("timeout kills a stuck worker, records why, and lets the next pass finish", async () => {
+	writeSession(agent, "project", "a.jsonl", simple("a", "synthetic question", "synthetic reply"));
+	const entry = path.join(agent, "hang.ts");
+	fs.writeFileSync(entry, 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);');
+	const pass = await runPass(dir, sessions, { duty: 1, childTimeoutMs: 150, childEntry: entry });
+	expect(pass.error).toBe("child_timeout");
+	expect(readPasses(dir)[0].end_reason).toBe("child_timeout");
+	expect(fs.existsSync(writerLockFile(dir))).toBe(false);
+	expect((await runPass(dir, sessions, { duty: 1 })).index?.parsed).toBe(1);
+});
+
+test("cancelling a pass waits for its worker and releases the lock", async () => {
+	writeSession(agent, "project", "a.jsonl", simple("a", "synthetic question", "synthetic reply"));
+	const entry = path.join(agent, "wait.ts");
+	const marker = path.join(agent, "started");
+	fs.writeFileSync(entry, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setInterval(() => {}, 1000);`);
+	const control = new AbortController();
+	const pending = runPass(dir, sessions, { duty: 1, childEntry: entry, signal: control.signal, childTimeoutMs: 3_000 });
+	try {
+		for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await Bun.sleep(10);
+		expect(fs.existsSync(marker)).toBe(true);
+		expect(tryWriterLock(dir)).toBeUndefined();
+	} finally { control.abort(); await pending; }
+	expect(readPasses(dir)[0].end_reason).toBe("stopped");
+	expect(() => process.kill(Number(fs.readFileSync(marker, "utf8")), 0)).toThrow();
+	expect(fs.existsSync(writerLockFile(dir))).toBe(false);
+});
+
+test("pass history keeps only the most recent 500 rows", () => {
+	const store = opened();
+	for (let i = 0; i < 507; i++) {
+		store.recordPass({ startedAtMs: i, durationMs: 10, filesProcessed: 1, chunksAdded: 2, vectorsAdded: 0, endReason: "completed", rssStartBytes: 3, rssEndBytes: 4, rssPeakBytes: 5, maxLoopDelayMs: 0 });
+	}
+	const rows = readPasses(dir);
+	expect(rows).toHaveLength(500);
+	expect(rows[0].started_at_ms).toBe(506);
+	expect(rows.at(-1)?.started_at_ms).toBe(7);
 });

@@ -32,6 +32,8 @@ export function teamSessionRoots(agentDir: string): string[] {
 }
 
 const inbox = (dir: string) => path.join(dir, "session-roots.pending");
+const isRequest = (entry: fs.Dirent) => entry.isFile() && /^[a-f0-9]{64}\.root$/.test(entry.name);
+export const hasSessionRootRequests = (dir: string) => dirents(inbox(dir)).some(isRequest);
 const requestName = (root: string) => `${createHash("sha256").update(root).digest("hex")}.root`;
 
 /** Queue a directory even if another process holds the writer lock or this session exits at once. */
@@ -63,7 +65,7 @@ export function importSessionRoots(dir: string, remember: (roots: string[]) => v
 	const pending = inbox(dir);
 	const entries: { file: string; root: string }[] = [];
 	for (const entry of dirents(pending)) {
-		if (!entry.isFile() || !/^[a-f0-9]{64}\.root$/.test(entry.name)) continue;
+		if (!isRequest(entry)) continue;
 		const file = path.join(pending, entry.name);
 		let root: string | undefined;
 		try {
