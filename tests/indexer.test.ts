@@ -186,6 +186,18 @@ test("a reader sees only complete lines, and the writer cuts a torn tail before 
 	expect(fs.statSync(path.join(dir, "vectors.bin")).size % 20).toBe(0);
 });
 
+test("refreshes that overlap load each chunk once, even when a load yields between slices", async () => {
+	openForWrite(dir);
+	const total = 4000;
+	const words = (i: number) => Array.from({ length: 60 }, (_, k) => `w${(i * 7 + k) % 997}`).join(" ");
+	appendChunks(dir, Array.from({ length: total }, (_, i) => ({ id: String(i).padStart(16, "0"), file: "/f", entry: `e${i}`, ts: "2026-01-01T00:00:00Z", cwd: "/c", kind: "turn" as const, part: 0, parts: 1, head: "", text: `사용자: ${words(i)}` })));
+	// The search and the background pass of one process share this reader and refresh it at the same time.
+	const reader = new Store(dir);
+	await Promise.all([reader.refresh(), reader.refresh(), reader.refresh()]);
+	expect(reader.chunkCount).toBe(total);
+	expect(new Set(reader.ids()).size).toBe(total);
+});
+
 test("only one process writes: a second pass finds the lock taken, a dead holder's lock is taken over", async () => {
 	writeSession(agent, "--proj--", "a.jsonl", simple("a", "question about alpha", "answer about alpha"));
 	const lock = tryWriterLock(dir)!;

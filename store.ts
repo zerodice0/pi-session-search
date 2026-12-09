@@ -213,14 +213,15 @@ export class Store {
 		return this.tsMs[seq] ?? 0;
 	}
 
-	/** Load what was appended since the last call. Calls overlap safely: a second one waits for the first and then looks again. */
+	/**
+	 * Load what was appended since the last call. Calls overlap safely: each one is chained, before it
+	 * yields, behind the call before it, so two loads never read the same bytes at once (a load yields
+	 * between slices of a large file).
+	 */
 	refresh(): Promise<void> {
-		const run = async () => {
-			await this.busy?.catch(() => {});
-			this.busy = this.load();
-			return this.busy;
-		};
-		return run();
+		const next = (this.busy ?? Promise.resolve()).catch(() => {}).then(() => this.load());
+		this.busy = next;
+		return next;
 	}
 
 	private reset(chunks: boolean, vectors: boolean) {
