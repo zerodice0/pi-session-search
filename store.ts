@@ -7,8 +7,10 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ParsedChunk } from "./extract.ts";
 import { type Hit, isHexPrefix, tokenize } from "./lexical.ts";
+import { importSessionRoots } from "./session-roots.ts";
 
-const STORE_VERSION = 2;
+const STORE_VERSION = 3;
+const SESSION_ROOTS_SCHEMA = "CREATE TABLE session_roots (dir TEXT PRIMARY KEY) WITHOUT ROWID";
 const BUSY_TIMEOUT_MS = 5000;
 export const SEARCH_IDLE_MS = 10 * 60 * 1000;
 const VECTOR_BLOCK_BYTES = 4 * 1024 * 1024;
@@ -51,6 +53,7 @@ const SCHEMA = `
 		doc_format TEXT
 	);
 	CREATE TABLE files (file TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms REAL NOT NULL) WITHOUT ROWID;
+	${SESSION_ROOTS_SCHEMA};
 	CREATE TABLE chunks (
 		seq INTEGER PRIMARY KEY,
 		id TEXT NOT NULL UNIQUE,
@@ -162,13 +165,16 @@ export function openForWrite(dir: string): StoreWriter {
 				db.exec(SCHEMA);
 				db.prepare("INSERT INTO metadata(singleton, identity) VALUES (1, ?)").run(randomUUID());
 			});
-		} else if (version === 1) {
-			// Reparse source files once to recover dialogue continuations that lacked a speaker prefix.
-			transaction(db, () => db.exec(`DELETE FROM files; PRAGMA user_version = ${STORE_VERSION}`));
+		} else if (version === 1 || version === 2) {
+			transaction(db, () => {
+				// Reparse version-one files once to recover dialogue continuations without a speaker prefix.
+				if (version === 1) db.exec("DELETE FROM files");
+				db.exec(`${SESSION_ROOTS_SCHEMA}; PRAGMA user_version = ${STORE_VERSION}`);
+			});
 		} else if (version !== STORE_VERSION) {
 			throw new Error(`Unsupported session-search SQLite schema version: ${version}`);
 		}
-		return new StoreWriter(db);
+		return new StoreWriter(db, dir);
 	} catch (err) {
 		db.close();
 		throw err;
@@ -177,6 +183,7 @@ export function openForWrite(dir: string): StoreWriter {
 
 export class StoreWriter {
 	private db: DatabaseSync;
+	private dir: string;
 	private fileState: StatementSync;
 	private putFileState: StatementSync;
 	private putChunk: StatementSync;
@@ -187,8 +194,9 @@ export class StoreWriter {
 	private putVector: StatementSync;
 	private closed = false;
 
-	constructor(db: DatabaseSync) {
+	constructor(db: DatabaseSync, dir: string) {
 		this.db = db;
+		this.dir = dir;
 		this.fileState = db.prepare("SELECT 1 FROM files WHERE file = ? AND size = ? AND mtime_ms = ?");
 		this.putFileState = db.prepare(`INSERT INTO files VALUES (?, ?, ?) ON CONFLICT(file) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms`);
 		this.putChunk = db.prepare(`INSERT INTO chunks (${CHUNK_COLUMNS}, time_ms, embeddable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING seq`);
@@ -209,6 +217,16 @@ export class StoreWriter {
 
 	indexed(file: string, size: number, mtimeMs: number): boolean {
 		return !!this.fileState.get(file, size, mtimeMs);
+	}
+
+	additionalSessionRoots(): string[] {
+		importSessionRoots(this.dir, (roots) => {
+			const put = this.db.prepare("INSERT OR IGNORE INTO session_roots (dir) VALUES (?)");
+			transaction(this.db, () => {
+				for (const dir of roots) put.run(dir);
+			});
+		});
+		return this.db.prepare("SELECT dir FROM session_roots ORDER BY dir").all().map((row) => row.dir as string);
 	}
 
 	/** Save chunks and their FTS rows together. Only the last batch marks the file as indexed. */
@@ -436,7 +454,7 @@ export class Store {
 				throw err;
 			}
 			// The file may already exist although its first writer has not yet committed the schema.
-			if (version !== 1 && version !== STORE_VERSION) {
+			if (version < 1 || version > STORE_VERSION) {
 				endRead(db);
 				db = undefined;
 			}

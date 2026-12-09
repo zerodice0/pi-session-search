@@ -10,6 +10,7 @@ import * as readline from "node:readline";
 import type { EmbeddingApi } from "./embedding-link.ts";
 import { type LockFile, tryLockFile } from "./lockfile.ts";
 import { SessionParser } from "./extract.ts";
+import { ARTIFACTS_DIR, teamSessionRoots } from "./session-roots.ts";
 import { openForWrite, type StoreWriter, writerLockFile } from "./store.ts";
 
 /** Documents per embedding request. Small, so a query from another session waits for at most one of them. */
@@ -24,8 +25,6 @@ const PENDING_PAGE = 400;
 const LOCK_PID_GRACE_MS = 5000;
 /** A writer lock that has not been touched for this long is taken over. */
 const LOCK_STALE_MS = 2 * 60 * 1000;
-const SKIP_DIRS = new Set(["subagent-artifacts"]);
-
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export interface SessionFile {
@@ -50,7 +49,7 @@ export function listSessionFiles(sessionsDir: string): SessionFile[] {
 		for (const e of entries) {
 			const full = path.join(dir, e.name);
 			if (e.isDirectory()) {
-				if (!SKIP_DIRS.has(e.name)) walk(full);
+				if (e.name !== ARTIFACTS_DIR) walk(full);
 			} else if (e.isFile() && e.name.endsWith(".jsonl")) {
 				try {
 					const st = fs.statSync(full);
@@ -121,7 +120,10 @@ export async function indexSessions(store: StoreWriter, sessionsDir: string, opt
 	const now = opts.now ?? Date.now;
 	const settle = opts.settleMs ?? SETTLE_MS;
 	const throttle = new Throttle(opts.duty ?? 0.3);
-	const all = listSessionFiles(sessionsDir).sort((a, b) => b.mtimeMs - a.mtimeMs);
+	const roots = [sessionsDir, ...teamSessionRoots(path.dirname(sessionsDir)), ...store.additionalSessionRoots()];
+	const files = new Map<string, SessionFile>();
+	for (const root of new Set(roots)) for (const f of listSessionFiles(root)) files.set(f.file, f);
+	const all = [...files.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
 	const result: IndexResult = { files: all.length, parsed: 0, deferred: 0, added: 0 };
 	// Files that disappeared stay indexed: their chunks are still worth finding.
 	for (const f of all) {

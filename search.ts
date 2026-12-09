@@ -5,9 +5,11 @@
  * alone, and the first line of the result says so and why.
  */
 import * as path from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { EMBEDDING_MISSING, type EmbeddingApi } from "./embedding-link.ts";
 import { type EmbeddingSource, resolveEmbedding } from "./indexer.ts";
 import { isIdentifierLike, tokenize } from "./lexical.ts";
+import { isTeamSessionPath } from "./session-roots.ts";
 import { type ChunkRecord, type StoreReader, storeDir, storeFor } from "./store.ts";
 
 export const DEFAULT_LIMIT = 5;
@@ -164,14 +166,15 @@ export async function searchSessions(
 		if (!picked.length) return { text: `${head}\n\n일치하는 항목이 없습니다.`, returned: 0, mode: reason ? "lexical" : "hybrid", reason };
 
 		const terms = [...new Set([...tokens, ...query.toLowerCase().split(/[\s,;()"'`]+/)])];
+		const agentDir = getAgentDir();
 		const blocks = picked.map(({ r, rec }, i) => {
 			const via = [r.semanticRank ? `의미 #${r.semanticRank}` : "", r.lexicalRank ? `단어 #${r.lexicalRank}` : ""].filter(Boolean).join(" · ");
 			const what = rec.kind === "turn" ? "사용자 질문과 응답" : rec.kind === "compaction" ? "압축 요약" : "분기 요약";
-			const sub = path.basename(rec.file) === "session.jsonl" ? " · 하위 에이전트 실행" : "";
+			const source = isTeamSessionPath(agentDir, rec.file) ? " · pi-team 구성원 실행" : path.basename(rec.file) === "session.jsonl" ? " · 하위 에이전트 실행" : "";
 			const lines = [
 				`[${i + 1}] ${when(rec.ts)} · ${rec.cwd || "cwd 미상"}`,
 				`세션 파일: ${rec.file}`,
-				`항목 id: ${rec.entry} (${what}${rec.parts > 1 ? `, 조각 ${rec.part + 1}/${rec.parts}` : ""}${sub})`,
+				`항목 id: ${rec.entry} (${what}${rec.parts > 1 ? `, 조각 ${rec.part + 1}/${rec.parts}` : ""}${source})`,
 				`점수: ${r.score.toFixed(4)}${via ? ` (${via})` : ""}`,
 			];
 			if (rec.head) lines.push(`질문: ${rec.head}`);

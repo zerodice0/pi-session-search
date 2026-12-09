@@ -1,6 +1,6 @@
 // Index every session of this agent dir once, without the background throttle, and print what it cost.
 //   node scripts/index-all.ts [--no-embed] [--embed-only] [--budget-sec N]
-// PI_CODING_AGENT_DIR picks the agent dir (its sessions/ are read, its cache/session-search/ is written).
+// PI_CODING_AGENT_DIR picks the agent dir (its session roots are read, its cache/session-search/ is written).
 // Vectors come from pi-embedding-gemma2's api.ts (see embedding-api.ts); without it none are made.
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -22,7 +22,7 @@ const log = (m: string) => console.log(`[${((performance.now() - t0) / 1000).toF
 const counts = () => {
 	const r = storeFor(dir).read();
 	try {
-		return { chunks: r.chunkCount, vectors: r.vectorCount };
+		return { chunks: r.chunkCount, embeddable: r.embeddableCount, vectors: r.vectorCount };
 	} finally {
 		r.close();
 	}
@@ -61,5 +61,5 @@ if (flag("--no-embed") || flag("--embed-only")) {
 log("writer closed");
 const db = databaseFile(dir);
 const size = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0;
-const { chunks, vectors } = counts();
-log(`chunks ${chunks}, vectors ${vectors}; index.sqlite ${size(db)} bytes, index.sqlite-wal ${size(`${db}-wal`)} bytes`);
+const { chunks, embeddable, vectors } = counts();
+log(`chunks ${chunks}, embeddable ${embeddable}, vectors ${vectors}; index.sqlite ${size(db)} bytes, index.sqlite-wal ${size(`${db}-wal`)} bytes`);

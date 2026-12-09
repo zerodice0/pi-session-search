@@ -152,7 +152,7 @@ test("a version-one index rechecks files and recovers missing candidates without
 	const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 	const v1 = new DatabaseSync(databaseFile(dir));
 	try {
-		v1.exec("PRAGMA user_version = 1");
+		v1.exec("DROP TABLE session_roots; PRAGMA user_version = 1");
 	} finally {
 		v1.close();
 	}
@@ -167,6 +167,20 @@ test("a version-one index rechecks files and recovers missing candidates without
 	} finally {
 		reader.close();
 	}
+});
+
+test("version-two indexes keep file state when the extra-root table is added", async () => {
+	(await seed([record("existing", "previously indexed")])).close();
+	const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+	const v2 = new DatabaseSync(databaseFile(dir));
+	try {
+		v2.exec("DROP TABLE session_roots; PRAGMA user_version = 2");
+	} finally {
+		v2.close();
+	}
+	const db = (writer = openForWrite(dir));
+	expect(db.indexed("f", 1, 1)).toBe(true);
+	expect(db.additionalSessionRoots()).toEqual([]);
 });
 
 test("an open read snapshot does not block another process's writer in WAL mode", async () => {

@@ -4,9 +4,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import extension from "../index.ts";
 import { EMBEDDING_MISSING, type EmbeddingApi } from "../embedding-link.ts";
-import { type StoreReader, storeDir, storeFor } from "../store.ts";
+import { runPass, tryWriterLock } from "../indexer.ts";
+import { openForWrite, type StoreReader, storeDir, storeFor } from "../store.ts";
 import { eventsFor, fakeApi } from "./fake-embedding-api.ts";
-import { assistant, header, tempRoot, user, writeSession } from "./helpers.ts";
+import { assistant, header, jsonl, tempRoot, user, writeSession } from "./helpers.ts";
 
 let suite: string;
 let agent: string;
@@ -37,8 +38,8 @@ function load(provider?: { current: EmbeddingApi | undefined }) {
 	const tools: any[] = [];
 	const events = { emit: (channel: string, data: unknown) => eventsFor(provider?.current).emit(channel, data) };
 	extension({ on: (e: string, h: any) => void (handlers[e] ??= []).push(h), registerTool: (t: any) => void tools.push(t), events } as any);
-	const fire = async (e: string) => {
-		for (const h of handlers[e] ?? []) await h({}, {});
+	const fire = async (e: string, ctx?: unknown) => {
+		for (const h of handlers[e] ?? []) await h({}, ctx);
 	};
 	return { tools, fire };
 }
@@ -99,11 +100,79 @@ test("with the provider on the event bus, the background makes vectors and the t
 	}
 });
 
-test("a subagent child never indexes", async () => {
+const withSessionDir = (dir: string) => ({ sessionManager: { getSessionDir: () => dir } });
+const writeAt = (file: string, entries: object[]) => {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, jsonl(entries));
+	const t = new Date(Date.now() - 3600_000);
+	fs.utimesSync(file, t, t);
+};
+const session = (keyword: string) => [header(), user("u1", null, `find the ${keyword} marker`)];
+
+test("the default and team roots use the same filters and show distinct session labels", async () => {
+	const sessions = path.join(agent, "sessions");
+	const team = path.join(agent, "teams", "team-one", "sessions");
+	seed();
+	writeAt(path.join(sessions, "project", "runs", "session.jsonl"), session("childmarker"));
+	writeAt(path.join(team, "2026-01-01_run1.jsonl"), session("teammarker"));
+	writeAt(path.join(team, "subagent-artifacts", "artifact.jsonl"), session("artifactmarker"));
+	writeAt(path.join(team, "bad.jsonl"), [user("u1", null, "invalidmarker")]);
+	writeAt(path.join(agent, "teams", "team-one", "other", "outside.jsonl"), session("outsidemarker"));
+	const { tools, fire } = load();
+	for (const root of [path.join(sessions, "project"), team]) {
+		await fire("session_start", withSessionDir(root));
+		await fire("session_shutdown");
+	}
+	const result = await runPass(storeDir(), sessions, { duty: 1 });
+	expect(result.error).toBeUndefined();
+	expect(result.index?.added).toBe(3);
+	const execute = (query: string) => tools[0].execute("id", { query });
+	expect((await execute("teammarker")).content[0].text).toContain("pi-team 구성원 실행");
+	expect((await execute("childmarker")).content[0].text).toContain("하위 에이전트 실행");
+	for (const q of ["artifactmarker", "invalidmarker", "outsidemarker"]) expect((await execute(q)).details.returned).toBe(0);
+	const db = openForWrite(storeDir());
+	try {
+		expect(db.additionalSessionRoots()).toEqual([]);
+	} finally {
+		db.close();
+	}
+});
+
+test("custom roots reported under a held lock are remembered by later writers", async () => {
+	const dirs = ["custom-one", "custom-two", "missing"].map((d) => path.join(path.dirname(agent), d));
+	writeAt(path.join(dirs[0], "one.jsonl"), session("customone"));
+	writeAt(path.join(dirs[1], "two.jsonl"), session("customtwo"));
+	writeAt(path.join(dirs[0], "subagent-artifacts", "artifact.jsonl"), session("ignoredartifact"));
+	writeAt(path.join(dirs[1], "bad.jsonl"), [user("u1", null, "invalidcustom")]);
+	const lock = tryWriterLock(storeDir());
+	expect(lock).toBeDefined();
+	try {
+		for (const dir of dirs) {
+			const { fire } = load();
+			await fire("session_start", withSessionDir(dir));
+			await fire("session_shutdown");
+		}
+		expect(indexed((r) => r.chunkCount)).toBe(false);
+	} finally {
+		lock?.release();
+	}
+	const sessions = path.join(agent, "sessions");
+	const first = await runPass(storeDir(), sessions, { duty: 1 });
+	expect(first.error).toBeUndefined();
+	expect(first.index?.added).toBe(2);
+	writeAt(path.join(dirs[1], "later.jsonl"), session("customlater"));
+	const next = await runPass(storeDir(), sessions, { duty: 1 });
+	expect(next.error).toBeUndefined();
+	expect(next.index?.added).toBe(1);
+	const { tools } = load();
+	for (const q of ["customone", "customtwo", "customlater"]) expect((await tools[0].execute("id", { query: q })).details.returned).toBe(1);
+});
+
+test("a subagent child neither indexes nor registers a custom root", async () => {
 	process.env.PI_SUBAGENT_CHILD = "1";
 	seed();
 	const { tools, fire } = load();
-	await fire("session_start");
+	await fire("session_start", withSessionDir(path.join(path.dirname(agent), "child-external")));
 	await new Promise((r) => setTimeout(r, 300));
 	expect(fs.existsSync(storeDir())).toBe(false);
 	const r = await tools[0].execute("id", { query: "lighthouse" });
