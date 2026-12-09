@@ -5,7 +5,8 @@ import * as path from "node:path";
 import extension from "../index.ts";
 import { EMBEDDING_MISSING, type EmbeddingApi } from "../embedding-link.ts";
 import { runPass, tryWriterLock } from "../indexer.ts";
-import { openForWrite, type StoreReader, storeDir, storeFor } from "../store.ts";
+import { openForWrite, type StoreReader, storeFor } from "../store.ts";
+import { storeDir } from "../agent-dir.ts";
 import { eventsFor, fakeApi } from "./fake-embedding-api.ts";
 import { assistant, header, jsonl, tempRoot, user, writeSession } from "./helpers.ts";
 
@@ -75,6 +76,10 @@ test("a session indexes in the background and the tool then finds the conversati
 		expect(r.content[0].text).toContain("a.jsonl");
 		expect(r.content[0].text).toContain("a-u");
 		expect(r.details.returned).toBe(1);
+		expect(r.details.latencyMs).toBeGreaterThanOrEqual(0);
+		expect(r.details.rssBeforeBytes).toBeGreaterThan(0);
+		expect(r.details.rssAfterBytes).toBeGreaterThan(0);
+		expect(r.details).not.toHaveProperty("vectorLoadMs");
 		expect(r.details.reason).toBe(EMBEDDING_MISSING);
 	} finally {
 		await fire("session_shutdown");
@@ -90,6 +95,10 @@ test("with the provider on the event bus, the background makes vectors and the t
 		await until(() => indexed((r) => r.vectorCount));
 		const r = await tools[0].execute("id", { query: "lighthouse" });
 		expect(r.details.mode).toBe("hybrid");
+		expect(r.details.vectorLoadMs).toBeGreaterThanOrEqual(0);
+		const cached = await tools[0].execute("cached", { query: "lighthouse" });
+		expect(cached.details.mode).toBe("hybrid");
+		expect(cached.details).not.toHaveProperty("vectorLoadMs");
 		expect(r.content[0].text.split("\n")[0]).toContain("의미 검색 + 단어 검색 (test/embed-1)");
 		// The provider is looked up for every search: once it is gone, word search answers.
 		provider.current = undefined;

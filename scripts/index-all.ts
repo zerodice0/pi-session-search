@@ -6,7 +6,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { embedPending, indexSessions, runPass, tryWriterLock } from "../indexer.ts";
-import { databaseFile, openForWrite, storeDir, storeFor } from "../store.ts";
+import { databaseFile, openForWrite, storeFor } from "../store.ts";
+import { storeDir } from "../agent-dir.ts";
 import { loadEmbeddingApi } from "./embedding-api.ts";
 
 const args = process.argv.slice(2);

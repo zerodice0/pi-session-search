@@ -4,7 +4,6 @@ import * as fs from "node:fs";
 import { endianness } from "node:os";
 import * as path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ParsedChunk } from "./extract.ts";
 import { type Hit, isHexPrefix, tokenize } from "./lexical.ts";
 import { importSessionRoots } from "./session-roots.ts";
@@ -19,7 +18,7 @@ const LITTLE_ENDIAN = endianness() === "LE";
 const DB_FILE = "index.sqlite";
 const LEGACY_FILES = ["chunks.jsonl", "vectors.bin", "meta.json", "state.json"];
 
-export const storeDir = () => path.join(getAgentDir(), "cache", "session-search");
+export const indexDir = (agentDir: string) => path.join(agentDir, "cache", "session-search");
 export const databaseFile = (dir: string) => path.join(dir, DB_FILE);
 export const writerLockFile = (dir: string) => path.join(dir, "writer.lock");
 
@@ -377,12 +376,12 @@ export class StoreReader {
 	}
 
 	/** The closest `k` vectors, ranked by cosine similarity. */
-	async semantic(query: Float32Array, k: number): Promise<Hit[]> {
+	async semantic(query: Float32Array, k: number, onVectorLoad?: (ms: number) => void): Promise<Hit[]> {
 		const dim = this.modelInfo?.dim;
 		if (!this.db || !dim || query.length !== dim || k <= 0) return [];
 		const count = this.vectorCount;
 		if (!count) return [];
-		const matrix = await this.store.matrix(this.db, this.meta!, dim, count);
+		const matrix = await this.store.matrix(this.db, this.meta!, dim, count, onVectorLoad);
 		const scale = normalization(query);
 		const q = query.map((v) => v * scale);
 		const top: Hit[] = [];
@@ -474,16 +473,17 @@ export class Store {
 		this.idle.unref?.();
 	}
 
-	matrix(db: DatabaseSync, meta: VectorMeta, dim: number, count: number): Promise<Matrix> {
-		const next = this.loading.then(() => this.loadMatrix(db, meta, dim, count));
+	matrix(db: DatabaseSync, meta: VectorMeta, dim: number, count: number, onVectorLoad?: (ms: number) => void): Promise<Matrix> {
+		const next = this.loading.then(() => this.loadMatrix(db, meta, dim, count, onVectorLoad));
 		this.loading = next.then(() => {}, () => {});
 		return next;
 	}
 
-	private async loadMatrix(db: DatabaseSync, meta: VectorMeta, dim: number, count: number): Promise<Matrix> {
+	private async loadMatrix(db: DatabaseSync, meta: VectorMeta, dim: number, count: number, onVectorLoad?: (ms: number) => void): Promise<Matrix> {
 		const cached = this.cached;
 		const same = cached?.identity === meta.identity && cached.epoch === meta.epoch;
 		if (same && cached.count >= count) return cached;
+		const started = performance.now();
 		const matrix: Matrix = {
 			identity: meta.identity,
 			epoch: meta.epoch,
@@ -519,6 +519,7 @@ export class Store {
 			}
 		}
 		this.cached = matrix;
+		onVectorLoad?.(performance.now() - started);
 		return matrix;
 	}
 }

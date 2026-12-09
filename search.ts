@@ -10,7 +10,8 @@ import { EMBEDDING_MISSING, type EmbeddingApi } from "./embedding-link.ts";
 import { type EmbeddingSource, resolveEmbedding } from "./indexer.ts";
 import { isIdentifierLike, tokenize } from "./lexical.ts";
 import { isTeamSessionPath } from "./session-roots.ts";
-import { type ChunkRecord, type StoreReader, storeDir, storeFor } from "./store.ts";
+import { type ChunkRecord, type StoreReader, storeFor } from "./store.ts";
+import { storeDir } from "./agent-dir.ts";
 
 export const DEFAULT_LIMIT = 5;
 export const MAX_LIMIT = 20;
@@ -114,7 +115,7 @@ const header = (mode: string, store: StoreReader, shown: number, extra = "") => 
 
 export async function searchSessions(
 	q: { query: string; limit?: unknown },
-	opts: { dir?: string; embedding?: EmbeddingSource } = {},
+	opts: { dir?: string; embedding?: EmbeddingSource; onVectorLoad?: (ms: number) => void } = {},
 ): Promise<SearchAnswer> {
 	const query = (q.query ?? "").trim();
 	const limit = searchLimit(q.limit);
@@ -140,7 +141,7 @@ export async function searchSessions(
 			if (!store.embeddableCount) reason = "임베딩할 조각이 없음";
 			else if (!have || !store.vectorCount) reason = "문서 벡터가 아직 없음 (백그라운드에서 만드는 중)";
 			else if (have.model !== embedded.info.model || have.dim !== embedded.info.dim || have.docFormat !== embedded.info.docFormat) reason = "저장된 벡터가 지금 서버의 모델과 다름";
-			else semantic = await store.semantic(embedded.vectors[0], CANDIDATES);
+			else semantic = await store.semantic(embedded.vectors[0], CANDIDATES, opts.onVectorLoad);
 		}
 
 		const exact = tokens.some(isIdentifierLike);

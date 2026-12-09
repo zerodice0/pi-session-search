@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { EMBEDDING_MISSING, type EmbeddingApi } from "../embedding-link.ts";
 import { runPass } from "../indexer.ts";
 import { fuse, searchLimit, searchSessions, snippet } from "../search.ts";
-import { storeDir } from "../store.ts";
+import { storeDir } from "../agent-dir.ts";
 import { fakeApi } from "./fake-embedding-api.ts";
 import { assistant, branchSummary, header, tempRoot, toolResult, user, writeSession } from "./helpers.ts";
 

@@ -9,7 +9,7 @@ import { connectEmbedding } from "./embedding-link.ts";
 import { createBackground, type Background } from "./indexer.ts";
 import { DEFAULT_LIMIT, MAX_LIMIT, searchSessions } from "./search.ts";
 import { queueSessionRoot } from "./session-roots.ts";
-import { storeDir } from "./store.ts";
+import { storeDir } from "./agent-dir.ts";
 
 const DESC = `Search the conversations of earlier pi sessions on this machine (every project, not only the current one).
 Includes the default sessions folder, pi-team member runs, and custom session folders reported by pi.
@@ -57,13 +57,17 @@ export default function (pi: ExtensionAPI) {
 			limit: Type.Optional(Type.Number({ description: `max results (default ${DEFAULT_LIMIT}, max ${MAX_LIMIT}); omit for the default` })),
 		}),
 		async execute(_id, p) {
-			background?.kick();
+			const started = performance.now();
+			const rssBeforeBytes = process.memoryUsage.rss();
+			let vectorLoadMs: number | undefined;
+			const timing = () => ({ latencyMs: performance.now() - started, rssBeforeBytes, rssAfterBytes: process.memoryUsage.rss(), ...(vectorLoadMs === undefined ? {} : { vectorLoadMs }) });
 			try {
-				const r = await searchSessions(p, { embedding });
-				return { content: [{ type: "text", text: r.text }], details: { mode: r.mode, returned: r.returned, reason: r.reason } };
+				background?.kick();
+				const r = await searchSessions(p, { embedding, onVectorLoad: (ms) => { vectorLoadMs = ms; } });
+				return { content: [{ type: "text", text: r.text }], details: { mode: r.mode, returned: r.returned, reason: r.reason, ...timing() } };
 			} catch {
 				const reason = "세션 색인을 읽을 수 없음";
-				return { content: [{ type: "text", text: "세션 색인을 읽을 수 없습니다." }], details: { mode: "lexical" as const, returned: 0, reason } };
+				return { content: [{ type: "text", text: "세션 색인을 읽을 수 없습니다." }], details: { mode: "lexical" as const, returned: 0, reason, ...timing() } };
 			}
 		},
 	});

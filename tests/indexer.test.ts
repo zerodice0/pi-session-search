@@ -4,7 +4,8 @@ import { test, expect, beforeAll, afterAll, beforeEach, afterEach, spyOn } from 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { EMBED_BATCH, embedPending, indexSessions, listSessionFiles, runPass, tryWriterLock } from "../indexer.ts";
-import { databaseFile, openForWrite, Store, storeDir, storeFor, StoreWriter, writerLockFile } from "../store.ts";
+import { databaseFile, openForWrite, Store, storeFor, StoreWriter, writerLockFile } from "../store.ts";
+import { storeDir } from "../agent-dir.ts";
 import { fakeApi } from "./fake-embedding-api.ts";
 import { assistant, header, tempRoot, user, writeSession, jsonl } from "./helpers.ts";
 
