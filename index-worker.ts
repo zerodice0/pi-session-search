@@ -3,7 +3,7 @@ import { indexSessions, type IndexResult } from "./indexer.ts";
 import type { WorkerReport } from "./index-client.ts";
 import { measureProcess } from "./pass-metrics.ts";
 import { openForWrite } from "./store.ts";
-import { tryChildLock } from "./writer-lock.ts";
+import { tryChildLock, watchWriterLock } from "./writer-lock.ts";
 
 interface Work { dir: string; agentDir: string; now?: number; roots: string[]; owner: string; duty?: number; settleMs?: number }
 
@@ -20,15 +20,20 @@ if (process.send) {
 		try {
 			const guard = tryChildLock(dir, owner);
 			if (!guard) throw new Error("Writer reservation lost");
+			const heartbeat = watchWriterLock(guard);
 			try {
 				const store = openForWrite(dir);
 				try {
 					result = await indexSessions(store, roots[0], {
-						agentDir, roots, duty, settleMs, now: now === undefined ? undefined : () => now, stop: () => stopped,
+						agentDir, roots, duty, settleMs, now: now === undefined ? undefined : () => now, stop: () => stopped || heartbeat.lost(),
 						onIndexProgress: (index) => { result = index; send({ index, metrics: measure.snapshot() }); },
 					});
 				} finally { store.close(); }
-			} finally { guard.release(); }
+				if (!guard.owns()) stopped = true;
+			} finally {
+				heartbeat.stop();
+				guard.release();
+			}
 		} catch {
 			reason = "child_error";
 		}

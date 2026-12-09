@@ -13,7 +13,7 @@ import { measureProcess, type ProcessMetrics } from "./pass-metrics.ts";
 import { SessionParser } from "./extract.ts";
 import { ARTIFACTS_DIR, type FileState, sessionRootRequests, teamSessionRoots } from "./session-roots.ts";
 import { openForWrite, type StoreWriter, withIndexState } from "./store.ts";
-import { tryWriterLock } from "./writer-lock.ts";
+import { tryWriterLock, watchWriterLock } from "./writer-lock.ts";
 export { tryWriterLock } from "./writer-lock.ts";
 
 /** Documents per embedding request. Small, so a query from another session waits for at most one of them. */
@@ -147,7 +147,7 @@ export async function indexSessions(store: StoreWriter, sessionsDir: string, opt
 				}
 			}
 		} catch {
-			store.markFailed("session", f);
+			if (!opts.stop?.()) store.markFailed("session", f);
 			continue;
 		} finally { input.destroy(); }
 		const parsed = parser.finish();
@@ -260,10 +260,8 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 	const startedAtMs = Date.now();
 	const started = performance.now();
 	const measure = measureProcess();
-	// Older clients still consider an untouched writer lock stale after two minutes.
-	const heartbeat = setInterval(() => lock.touch(), 10_000);
-	heartbeat.unref();
-	const stop = () => !!(opts.signal?.aborted || opts.stop?.());
+	const heartbeat = watchWriterLock(lock);
+	const stop = () => !!(heartbeat.lost() || opts.signal?.aborted || opts.stop?.());
 	let store: StoreWriter | undefined;
 	try {
 		// Let a tool call that kicked the background pass continue before walking directories.
@@ -282,17 +280,17 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 				}
 				return false;
 			});
-			if (!needsIndex) return false;
+			if (!needsIndex || stop()) return false;
 			const launch = workerLaunch();
 			let idx: IndexResult | undefined;
 			if (launch) {
 				// Keep the pass lock but close the parent's SQLite writer before the worker opens its own.
 				store?.close();
 				store = undefined;
-				const controller = opts.stop ? new AbortController() : undefined;
-				const checkStop = controller && setInterval(() => { if (stop()) controller.abort(); }, 50);
+				const controller = new AbortController();
+				const checkStop = setInterval(() => { if (stop()) controller.abort(); }, 50);
 				try {
-					const signal = controller && opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller?.signal ?? opts.signal;
+					const signal = opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller.signal;
 					const child = await indexInChild(launch, { dir, agentDir, roots, owner: lock.owner, duty: opts.duty, settleMs: opts.settleMs, now: opts.now?.() }, { signal, timeoutMs: opts.childTimeoutMs, entry: opts.childEntry });
 					summary.child = { ...child, metrics: combineChildMetrics(summary.child?.metrics, child.metrics) };
 					idx = child.index;
@@ -315,10 +313,14 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 				return !!(have && info && (have.model !== info.model || have.dim !== info.dim || have.docFormat !== info.docFormat));
 			})) return summary;
 		}
+		if (!lock.owns()) return summary;
 		store ??= openForWrite(dir);
 		if (!opts.skipEmbedding) {
 			for (let round = 0; round < (opts.rounds ?? 1000) && !stop() && !summary.child?.reason; round++) {
-				if (round > 0) await indexChanged();
+				if (round > 0) {
+					await indexChanged();
+					if (!lock.owns()) break;
+				}
 				store ??= openForWrite(dir);
 				if (stop() || summary.child?.reason) break;
 				const emb = await embedPending(store, { ...opts, stop, touch: () => { lock.touch(); opts.touch?.(); } });
@@ -329,10 +331,9 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 	} catch (e) {
 		summary.error = e instanceof Error ? e.message : String(e);
 	} finally {
-		clearInterval(heartbeat);
 		try {
 			const metrics = measure.stop();
-			store?.recordPass({
+			if (store && lock.owns()) store.recordPass({
 				...metrics, child: summary.child?.metrics, startedAtMs, durationMs: performance.now() - started,
 				filesProcessed: summary.index?.parsed ?? 0, chunksAdded: summary.index?.added ?? 0,
 				vectorsAdded: summary.embed?.embedded ?? 0,
@@ -346,6 +347,7 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 		} catch (e) {
 			summary.error ??= e instanceof Error ? e.message : String(e);
 		} finally {
+			heartbeat.stop();
 			try { lock.release(); } catch (e) { summary.error ??= e instanceof Error ? e.message : String(e); }
 		}
 	}

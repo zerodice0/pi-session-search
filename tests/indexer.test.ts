@@ -7,7 +7,7 @@ import { EMBED_BATCH, embedPending, indexSessions, listSessionFiles, runPass, tr
 import { databaseFile, openForWrite, readPasses, Store, storeFor, StoreWriter, withIndexState, writerLockFile } from "../store.ts";
 import { workerLaunch } from "../index-client.ts";
 import { queueSessionRoot } from "../session-roots.ts";
-import { tryChildLock } from "../writer-lock.ts";
+import { tryChildLock, watchWriterLock } from "../writer-lock.ts";
 import { storeDir } from "../agent-dir.ts";
 import { fakeApi } from "./fake-embedding-api.ts";
 import { assistant, header, tempRoot, user, writeSession, jsonl } from "./helpers.ts";
@@ -425,4 +425,53 @@ test("a settled session becomes word-searchable between embedding rounds of the 
 		expect(fs.readFileSync(launches, "utf8")).toBe("started\nstarted\n");
 		expect(readPasses(dir)).toMatchObject([{ files_processed: 4, chunks_added: 4, vectors_added: 4 }]);
 	} finally { clock.mockRestore(); }
+});
+
+test("the writer and child locks recover despite a live pid when their heartbeat is stale", () => {
+	const file = writerLockFile(dir);
+	const parent = tryWriterLock(dir)!;
+	const child = tryChildLock(dir, parent.owner)!;
+	const old = new Date(Date.now() - 125_000);
+	fs.utimesSync(file, old, old);
+	// A stale parent does not bypass a recently refreshed child guard.
+	expect(tryWriterLock(dir)).toBeUndefined();
+	fs.utimesSync(`${file}.child`, old, old);
+	const next = tryWriterLock(dir)!;
+	try {
+		expect(next.owner).toMatch(new RegExp(`^${process.pid}\\n[0-9a-f]+\\n$`));
+		expect(next.owner).not.toBe(parent.owner);
+		parent.release();
+		child.release();
+		expect(next.owns()).toBe(true);
+		expect(tryChildLock(dir, parent.owner)).toBeUndefined();
+	} finally { next.release(); }
+});
+
+test("heartbeats refresh a held lock and detect replacement before work resumes", () => {
+	const parent = tryWriterLock(dir)!;
+	const child = tryChildLock(dir, parent.owner)!;
+	const parentBeat = watchWriterLock(parent);
+	const childBeat = watchWriterLock(child);
+	let time = performance.now();
+	const clock = spyOn(performance, "now").mockImplementation(() => time);
+	try {
+		const file = writerLockFile(dir);
+		const old = new Date(Date.now() - 125_000);
+		fs.utimesSync(file, old, old);
+		fs.utimesSync(`${file}.child`, old, old);
+		time += 10_001;
+		expect(parentBeat.lost()).toBe(false);
+		expect(childBeat.lost()).toBe(false);
+		expect(tryWriterLock(dir)).toBeUndefined();
+		parent.release();
+		time += 10_001;
+		expect(parentBeat.lost()).toBe(true);
+		expect(childBeat.lost()).toBe(true);
+	} finally {
+		clock.mockRestore();
+		childBeat.stop();
+		parentBeat.stop();
+		child.release();
+		parent.release();
+	}
 });
