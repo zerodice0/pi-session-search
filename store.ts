@@ -1,25 +1,25 @@
-/**
- * The index on disk and its in-memory reader.
- *
- * Everything lives in `<agent dir>/cache/session-search/` and is append-only, so many pi processes can read
- * while the one process that holds the writer lock appends:
- * - `chunks.jsonl`: one chunk per line, the id first. A chunk's number is its line number.
- * - `vectors.bin`: records of a 4-byte chunk number and `dim` little-endian float32 (L2-normalized).
- * - `meta.json`: format version, the embedding model the vectors came from, and two epochs. A reader that
- *   sees a new epoch (or a file that got shorter) drops what it loaded and reads again.
- * - `state.json`: the size and mtime of every session file already indexed (writer only).
- * A reader only trusts complete lines and complete records, and the writer cuts a torn tail off before it appends.
- */
+/** SQLite owns the word index and file state. Only an active search can load a vector matrix. */
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import { endianness } from "node:os";
 import * as path from "node:path";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { type Hit, Bm25Index, tokenize } from "./lexical.ts";
+import { type Hit, isHexPrefix, tokenize } from "./lexical.ts";
 
-export const STORE_VERSION = 1;
-const SLICE_BYTES = 8 * 1024 * 1024;
+const STORE_VERSION = 1;
+const BUSY_TIMEOUT_MS = 5000;
+export const SEARCH_IDLE_MS = 10 * 60 * 1000;
+const VECTOR_BLOCK_BYTES = 4 * 1024 * 1024;
 const YIELD_AFTER_MS = 20;
+const LITTLE_ENDIAN = endianness() === "LE";
+const DB_FILE = "index.sqlite";
+const LEGACY_FILES = ["chunks.jsonl", "vectors.bin", "meta.json", "state.json"];
+const TALK = /(^|\n)(사용자|어시스턴트): /;
 
 export const storeDir = () => path.join(getAgentDir(), "cache", "session-search");
+export const databaseFile = (dir: string) => path.join(dir, DB_FILE);
+export const writerLockFile = (dir: string) => path.join(dir, "writer.lock");
 
 export interface ChunkRecord {
 	id: string;
@@ -35,392 +35,459 @@ export interface ChunkRecord {
 	text: string;
 }
 
-export interface StoreMeta {
-	version: number;
+export interface VectorModel {
+	model: string;
+	dim: number;
+	docFormat: string;
+}
+
+interface VectorMeta {
+	identity: string;
 	epoch: number;
-	vecEpoch: number;
-	model?: string;
-	dim?: number;
-	docFormat?: string;
+	info?: VectorModel;
 }
 
-export interface IndexState {
-	version: number;
-	files: Record<string, { size: number; mtimeMs: number }>;
-}
+const CHUNK_COLUMNS = "id, file, entry, ts, cwd, kind, part, parts, head, text";
+const SCHEMA = `
+	CREATE TABLE metadata (
+		singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+		identity TEXT NOT NULL,
+		epoch INTEGER NOT NULL DEFAULT 0,
+		model TEXT,
+		dim INTEGER,
+		doc_format TEXT
+	);
+	CREATE TABLE files (file TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms REAL NOT NULL) WITHOUT ROWID;
+	CREATE TABLE chunks (
+		seq INTEGER PRIMARY KEY,
+		id TEXT NOT NULL UNIQUE,
+		file TEXT NOT NULL,
+		entry TEXT NOT NULL,
+		ts TEXT NOT NULL,
+		cwd TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		part INTEGER NOT NULL,
+		parts INTEGER NOT NULL,
+		head TEXT NOT NULL,
+		text TEXT NOT NULL,
+		time_ms INTEGER NOT NULL,
+		embeddable INTEGER NOT NULL
+	);
+	CREATE INDEX chunks_to_embed ON chunks(time_ms DESC, seq DESC) WHERE embeddable = 1;
+	CREATE VIRTUAL TABLE chunks_fts USING fts5(terms, content = '');
+	CREATE TABLE vectors (
+		row INTEGER PRIMARY KEY,
+		seq INTEGER NOT NULL UNIQUE REFERENCES chunks(seq),
+		vector BLOB NOT NULL
+	);
+	PRAGMA user_version = ${STORE_VERSION};
+`;
 
-const chunksFile = (dir: string) => path.join(dir, "chunks.jsonl");
-const vectorsFile = (dir: string) => path.join(dir, "vectors.bin");
-const metaFile = (dir: string) => path.join(dir, "meta.json");
-const stateFile = (dir: string) => path.join(dir, "state.json");
-export const writerLockFile = (dir: string) => path.join(dir, "writer.lock");
+let Database: typeof DatabaseSync | undefined;
 
-const sizeOf = (file: string) => {
-	try {
-		return fs.statSync(file).size;
-	} catch {
-		return 0;
-	}
-};
-
-function writeJsonAtomic(file: string, value: unknown): void {
-	const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-	try {
-		fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
-		fs.renameSync(tmp, file);
-	} catch (e) {
-		fs.rmSync(tmp, { force: true });
-		throw e;
-	}
-}
-
-export function readMeta(dir: string): StoreMeta | undefined {
-	try {
-		const m = JSON.parse(fs.readFileSync(metaFile(dir), "utf8"));
-		return m && typeof m === "object" && typeof m.version === "number" ? (m as StoreMeta) : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-// ---------------------------------------------------------------- writer (caller holds the writer lock)
-
-/**
- * Prepare the store for appending: create it, wipe it when it has another format version, and cut a torn
- * tail (a half-written line or record from a writer that died) off both files.
- */
-export function openForWrite(dir: string): StoreMeta {
-	fs.mkdirSync(dir, { recursive: true });
-	let meta = readMeta(dir);
-	if (!meta || meta.version !== STORE_VERSION) {
-		const epoch = (meta?.epoch ?? 0) + 1;
-		for (const f of [chunksFile(dir), vectorsFile(dir), stateFile(dir)]) fs.rmSync(f, { force: true });
-		meta = { version: STORE_VERSION, epoch, vecEpoch: 1 };
-		writeJsonAtomic(metaFile(dir), meta);
-	}
-	const cf = chunksFile(dir);
-	if (fs.existsSync(cf)) {
-		const size = sizeOf(cf);
-		const fd = fs.openSync(cf, "r+");
+function connect(file: string, readOnly: boolean): DatabaseSync {
+	if (!Database) {
+		// Node 22 emits this on the synchronous builtin load. Leave every other warning alone.
+		const emitWarning = process.emitWarning;
+		process.emitWarning = ((...args: unknown[]) => {
+			const [warning, type] = args;
+			if (warning === "SQLite is an experimental feature and might change at any time" &&
+				(type === "ExperimentalWarning" || (type && typeof type === "object" && "type" in type && type.type === "ExperimentalWarning"))) return;
+			Reflect.apply(emitWarning, process, args);
+		}) as typeof emitWarning;
 		try {
-			// Look back from the end for the last newline.
-			const tail = Buffer.alloc(Math.min(size, 1 << 20));
-			fs.readSync(fd, tail, 0, tail.length, size - tail.length);
-			const nl = tail.lastIndexOf(10);
-			const keep = nl < 0 ? (size > tail.length ? size : 0) : size - tail.length + nl + 1;
-			if (keep !== size) fs.ftruncateSync(fd, keep);
+			Database = (process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite")).DatabaseSync;
 		} finally {
-			fs.closeSync(fd);
+			process.emitWarning = emitWarning;
 		}
 	}
-	if (meta.dim && fs.existsSync(vectorsFile(dir))) {
-		const rec = 4 + meta.dim * 4;
-		const size = sizeOf(vectorsFile(dir));
-		if (size % rec) fs.truncateSync(vectorsFile(dir), size - (size % rec));
-	}
-	return meta;
-}
-
-export function appendChunks(dir: string, records: ChunkRecord[]): void {
-	if (!records.length) return;
-	const lines = records.map((r) => `${JSON.stringify({ id: r.id, file: r.file, entry: r.entry, ts: r.ts, cwd: r.cwd, kind: r.kind, part: r.part, parts: r.parts, head: r.head, text: r.text })}\n`);
-	fs.appendFileSync(chunksFile(dir), lines.join(""), { mode: 0o600 });
-}
-
-/** Record which embedding setup the vectors come from; vectors made with another one are dropped. */
-export function useVectorModel(dir: string, info: { model: string; dim: number; docFormat: string }): StoreMeta {
-	const meta = readMeta(dir) ?? openForWrite(dir);
-	if (meta.model === info.model && meta.dim === info.dim && meta.docFormat === info.docFormat) return meta;
-	fs.rmSync(vectorsFile(dir), { force: true });
-	const next: StoreMeta = { ...meta, vecEpoch: meta.vecEpoch + 1, model: info.model, dim: info.dim, docFormat: info.docFormat };
-	writeJsonAtomic(metaFile(dir), next);
-	return next;
-}
-
-export function appendVectors(dir: string, dim: number, rows: { seq: number; vector: Float32Array }[]): void {
-	if (!rows.length) return;
-	const rec = 4 + dim * 4;
-	const buf = Buffer.alloc(rec * rows.length);
-	rows.forEach((r, i) => {
-		buf.writeUInt32LE(r.seq, i * rec);
-		let norm = 0;
-		for (let j = 0; j < dim; j++) norm += r.vector[j] * r.vector[j];
-		const scale = norm > 0 ? 1 / Math.sqrt(norm) : 1;
-		for (let j = 0; j < dim; j++) buf.writeFloatLE(r.vector[j] * scale, i * rec + 4 + j * 4);
-	});
-	fs.appendFileSync(vectorsFile(dir), buf, { mode: 0o600 });
-}
-
-export function readState(dir: string): IndexState {
+	const db = new Database(file, { readOnly });
 	try {
-		const s = JSON.parse(fs.readFileSync(stateFile(dir), "utf8"));
-		if (s && s.version === STORE_VERSION && s.files && typeof s.files === "object") return s as IndexState;
-	} catch {}
-	return { version: STORE_VERSION, files: {} };
+		db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+		return db;
+	} catch (err) {
+		db.close();
+		throw err;
+	}
 }
 
-export function writeState(dir: string, state: IndexState): void {
-	writeJsonAtomic(stateFile(dir), state);
+const schemaVersion = (db: DatabaseSync) => Number(db.prepare("PRAGMA user_version").get()?.user_version);
+
+function transaction<T>(db: DatabaseSync, work: () => T): T {
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		const result = work();
+		db.exec("COMMIT");
+		return result;
+	} catch (err) {
+		// Some I/O errors roll back the transaction themselves.
+		try { db.exec("ROLLBACK"); } catch {}
+		throw err;
+	}
 }
 
-// ---------------------------------------------------------------- reader
+function endRead(db: DatabaseSync): void {
+	try {
+		db.exec("ROLLBACK");
+	} finally {
+		db.close();
+	}
+}
 
-const TALK = /(^|\n)(사용자|어시스턴트): /;
-const tick = () => new Promise<void>((r) => setImmediate(r));
+function vectorMeta(db: DatabaseSync): VectorMeta {
+	const m = db.prepare("SELECT identity, epoch, model, dim, doc_format FROM metadata WHERE singleton = 1").get()!;
+	return {
+		identity: m.identity as string,
+		epoch: m.epoch as number,
+		info: m.model === null ? undefined : { model: m.model as string, dim: m.dim as number, docFormat: m.doc_format as string },
+	};
+}
 
-/** An incremental in-memory view of the store: BM25 postings, chunk offsets and the vectors. Reading never blocks for long. */
-export class Store {
-	private epoch = -1;
-	private vecEpoch = -1;
-	private chunkOff = 0;
-	private vecOff = 0;
-	private offsets: number[] = [];
-	private lengths: number[] = [];
-	private tsMs: number[] = [];
-	private idList: string[] = [];
-	/** 1 for turn pieces that hold no user or assistant text (only tool lines): embedded after everything else. */
-	private toolOnly: number[] = [];
-	private bm25 = new Bm25Index();
-	private dim = 0;
-	private rowSeq: number[] = [];
-	private rowOf = new Map<number, number>();
-	private data = new Float32Array(0);
-	private busy: Promise<void> | undefined;
-	meta: StoreMeta | undefined;
+// FTS sees one ASCII word per lexical token, even for accents and punctuation. Fixed-width
+// hex bytes preserve prefixes without introducing token boundaries or FTS query syntax.
+const ftsToken = (token: string) => `t${Buffer.from(token).toString("hex")}`;
 
-	readonly dir: string;
-	constructor(dir: string) {
-		this.dir = dir;
+/** Open a writer for one indexing pass. The caller must hold writer.lock. */
+export function openForWrite(dir: string): StoreWriter {
+	fs.mkdirSync(dir, { recursive: true });
+	for (const file of LEGACY_FILES) fs.rmSync(path.join(dir, file), { force: true });
+	const file = databaseFile(dir);
+	try {
+		// Keep session content private, including the WAL and shared memory sidecars SQLite creates.
+		fs.closeSync(fs.openSync(file, "wx", 0o600));
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+	}
+	const db = connect(file, false);
+	try {
+		if (db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode !== "wal") {
+			throw new Error("Session-search SQLite index requires WAL mode");
+		}
+		const version = schemaVersion(db);
+		if (version === 0) {
+			transaction(db, () => {
+				db.exec(SCHEMA);
+				db.prepare("INSERT INTO metadata(singleton, identity) VALUES (1, ?)").run(randomUUID());
+			});
+		} else if (version !== STORE_VERSION) {
+			throw new Error(`Unsupported session-search SQLite schema version: ${version}`);
+		}
+		return new StoreWriter(db);
+	} catch (err) {
+		db.close();
+		throw err;
+	}
+}
+
+export class StoreWriter {
+	private db: DatabaseSync;
+	private fileState: StatementSync;
+	private putFileState: StatementSync;
+	private putChunk: StatementSync;
+	private putFTS: StatementSync;
+	private missingVectors: StatementSync;
+	private getChunk: StatementSync;
+	private putVector: StatementSync;
+	private closed = false;
+
+	constructor(db: DatabaseSync) {
+		this.db = db;
+		this.fileState = db.prepare("SELECT 1 FROM files WHERE file = ? AND size = ? AND mtime_ms = ?");
+		this.putFileState = db.prepare(`INSERT INTO files VALUES (?, ?, ?) ON CONFLICT(file) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms`);
+		this.putChunk = db.prepare(`INSERT INTO chunks (${CHUNK_COLUMNS}, time_ms, embeddable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING seq`);
+		this.putFTS = db.prepare("INSERT INTO chunks_fts(rowid, terms) VALUES (?, ?)");
+		this.missingVectors = db.prepare(`
+			SELECT seq FROM chunks
+			WHERE embeddable = 1 AND NOT EXISTS (SELECT 1 FROM vectors WHERE vectors.seq = chunks.seq)
+			ORDER BY time_ms DESC, seq DESC LIMIT ?
+		`);
+		this.getChunk = db.prepare(`SELECT ${CHUNK_COLUMNS} FROM chunks WHERE seq = ?`);
+		this.putVector = db.prepare(`
+			INSERT INTO vectors(seq, vector)
+			SELECT seq, ? FROM chunks WHERE seq = ? AND embeddable = 1
+			ON CONFLICT(seq) DO NOTHING
+		`);
+	}
+
+	indexed(file: string, size: number, mtimeMs: number): boolean {
+		return !!this.fileState.get(file, size, mtimeMs);
+	}
+
+	/** A file's chunks, FTS postings and state become visible together, or not at all. */
+	saveSession(file: string, size: number, mtimeMs: number, records: ChunkRecord[]): number {
+		return transaction(this.db, () => {
+			let added = 0;
+			for (const r of records) {
+				const embeddable = r.kind !== "turn" || TALK.test(r.text);
+				const row = this.putChunk.get(r.id, r.file, r.entry, r.ts, r.cwd, r.kind, r.part, r.parts, r.head, r.text, Date.parse(r.ts) || 0, Number(embeddable));
+				if (!row) continue;
+				this.putFTS.run(row.seq as number, tokenize(r.text).map(ftsToken).join(" "));
+				added++;
+			}
+			this.putFileState.run(file, size, mtimeMs);
+			return added;
+		});
+	}
+
+	pending(limit: number): number[] {
+		return this.missingVectors.all(limit).map((row) => row.seq as number);
+	}
+
+	readRecord(seq: number): ChunkRecord {
+		return this.getChunk.get(seq) as unknown as ChunkRecord;
+	}
+
+	get modelInfo(): VectorModel | undefined {
+		return vectorMeta(this.db).info;
+	}
+
+	/** Store a batch of normalized little-endian float32 vectors. A model change invalidates vectors only. */
+	saveVectors(info: VectorModel, rows: { seq: number; vector: Float32Array }[]): { added: number; reset: boolean } {
+		return transaction(this.db, () => {
+			const old = this.modelInfo;
+			const changed = old?.model !== info.model || old?.dim !== info.dim || old?.docFormat !== info.docFormat;
+			let reset = false;
+			if (changed) {
+				reset = Number(this.db.prepare("DELETE FROM vectors").run().changes) > 0;
+				this.db.prepare("UPDATE metadata SET epoch = epoch + 1, model = ?, dim = ?, doc_format = ? WHERE singleton = 1").run(info.model, info.dim, info.docFormat);
+			}
+			let added = 0;
+			for (const { seq, vector } of rows) {
+				if (vector.length !== info.dim) continue;
+				const bytes = Buffer.allocUnsafe(info.dim * 4);
+				const scale = normalization(vector);
+				for (let j = 0; j < info.dim; j++) bytes.writeFloatLE(vector[j] * scale, j * 4);
+				added += Number(this.putVector.run(bytes, seq).changes);
+			}
+			return { added, reset };
+		});
+	}
+
+	close(): void {
+		if (this.closed) return;
+		this.closed = true;
+		try {
+			// Checkpoint what readers have released; never wait for another process's search to reclaim the file.
+			this.db.exec("PRAGMA wal_checkpoint(PASSIVE); PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE)");
+		} finally {
+			this.db.close();
+		}
+	}
+}
+
+interface VectorBlock {
+	rows: Float32Array;
+	seqs: Float64Array;
+}
+
+interface Matrix {
+	identity: string;
+	epoch: number;
+	lastRow: number;
+	count: number;
+	blocks: VectorBlock[];
+}
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const normalization = (vector: Float32Array) => {
+	let sum = 0;
+	for (const v of vector) sum += v * v;
+	return sum > 0 ? 1 / Math.sqrt(sum) : 1;
+};
+
+/** A read snapshot for one search: the rankings, counts, embedding model and snippets agree while a writer commits. */
+export class StoreReader {
+	private db: DatabaseSync | undefined;
+	private store: Store;
+	private closed = false;
+	private meta: VectorMeta | undefined;
+	private chunks: number | undefined;
+	private vectors: number | undefined;
+
+	constructor(store: Store, db?: DatabaseSync) {
+		this.db = db;
+		this.store = store;
 	}
 
 	get chunkCount(): number {
-		return this.offsets.length;
+		return this.db ? (this.chunks ??= Number(this.db.prepare("SELECT count(*) AS n FROM chunks").get()!.n)) : 0;
 	}
 	get vectorCount(): number {
-		return this.rowSeq.length;
+		return this.db ? (this.vectors ??= Number(this.db.prepare("SELECT count(*) AS n FROM vectors").get()!.n)) : 0;
 	}
-	get modelInfo(): { model: string; dim: number; docFormat: string } | undefined {
-		const m = this.meta;
-		return m?.model && m.dim && m.docFormat ? { model: m.model, dim: m.dim, docFormat: m.docFormat } : undefined;
-	}
-	ids(): readonly string[] {
-		return this.idList;
-	}
-	hasVector(seq: number): boolean {
-		return this.rowOf.has(seq);
-	}
-	timeOf(seq: number): number {
-		return this.tsMs[seq] ?? 0;
-	}
-
-	/**
-	 * Load what was appended since the last call. Calls overlap safely: each one is chained, before it
-	 * yields, behind the call before it, so two loads never read the same bytes at once (a load yields
-	 * between slices of a large file).
-	 */
-	refresh(): Promise<void> {
-		const next = (this.busy ?? Promise.resolve()).catch(() => {}).then(() => this.load());
-		this.busy = next;
-		return next;
-	}
-
-	private reset(chunks: boolean, vectors: boolean) {
-		if (chunks) {
-			this.chunkOff = 0;
-			this.offsets = [];
-			this.lengths = [];
-			this.tsMs = [];
-			this.idList = [];
-			this.toolOnly = [];
-			this.bm25.reset();
-		}
-		if (vectors || chunks) {
-			this.vecOff = 0;
-			this.rowSeq = [];
-			this.rowOf.clear();
-			this.data = new Float32Array(0);
-		}
-	}
-
-	private async load(): Promise<void> {
-		const meta = readMeta(this.dir);
-		this.meta = meta;
-		if (!meta || meta.version !== STORE_VERSION) {
-			this.reset(true, true);
-			this.epoch = -1;
-			return;
-		}
-		if (meta.epoch !== this.epoch) {
-			this.reset(true, true);
-			this.epoch = meta.epoch;
-			this.vecEpoch = meta.vecEpoch;
-		} else if (meta.vecEpoch !== this.vecEpoch) {
-			this.reset(false, true);
-			this.vecEpoch = meta.vecEpoch;
-		}
-		await this.loadChunks();
-		await this.loadVectors(meta);
-	}
-
-	private async loadChunks(): Promise<void> {
-		const file = chunksFile(this.dir);
-		const size = sizeOf(file);
-		if (size < this.chunkOff) this.reset(true, true);
-		if (size === this.chunkOff) return;
-		const fd = fs.openSync(file, "r");
-		let sliceStart = Date.now();
-		try {
-			while (this.chunkOff < size) {
-				const want = Math.min(SLICE_BYTES, size - this.chunkOff);
-				const buf = Buffer.alloc(want);
-				const got = fs.readSync(fd, buf, 0, want, this.chunkOff);
-				let start = 0;
-				for (;;) {
-					const nl = buf.indexOf(10, start);
-					if (nl < 0 || nl >= got) break;
-					const line = buf.toString("utf8", start, nl);
-					try {
-						const rec = JSON.parse(line) as ChunkRecord;
-						this.offsets.push(this.chunkOff + start);
-						this.lengths.push(nl - start);
-						this.tsMs.push(Date.parse(rec.ts) || 0);
-						this.idList.push(rec.id);
-						this.toolOnly.push(rec.kind === "turn" && !TALK.test(rec.text) ? 1 : 0);
-						this.bm25.add(tokenize(rec.text));
-					} catch {
-						// A line that is not a chunk still takes its number, so vector records keep pointing at the right chunk.
-						this.offsets.push(this.chunkOff + start);
-						this.lengths.push(nl - start);
-						this.tsMs.push(0);
-						this.idList.push("");
-						this.toolOnly.push(0);
-						this.bm25.add([]);
-					}
-					start = nl + 1;
-					if (Date.now() - sliceStart > YIELD_AFTER_MS) {
-						await tick();
-						sliceStart = Date.now();
-					}
-				}
-				if (start === 0) break; // no complete line in this slice
-				this.chunkOff += start;
-			}
-		} finally {
-			fs.closeSync(fd);
-		}
-	}
-
-	private async loadVectors(meta: StoreMeta): Promise<void> {
-		if (!meta.dim) return;
-		if (meta.dim !== this.dim) {
-			this.dim = meta.dim;
-			this.reset(false, true);
-		}
-		const dim = this.dim;
-		const file = vectorsFile(this.dir);
-		const size = sizeOf(file);
-		if (size < this.vecOff) this.reset(false, true);
-		const rec = 4 + dim * 4;
-		if (this.vecOff + rec > size) return;
-		const fd = fs.openSync(file, "r");
-		let sliceStart = Date.now();
-		try {
-			while (this.vecOff + rec <= size) {
-				const records = Math.min(Math.floor(SLICE_BYTES / rec), Math.floor((size - this.vecOff) / rec));
-				const buf = Buffer.alloc(records * rec);
-				const whole = Math.floor(fs.readSync(fd, buf, 0, buf.length, this.vecOff) / rec);
-				if (!whole) break;
-				if ((this.rowSeq.length + whole) * dim > this.data.length) {
-					const grown = new Float32Array(Math.max((this.rowSeq.length + whole) * dim, this.data.length * 2));
-					grown.set(this.data.subarray(0, this.rowSeq.length * dim));
-					this.data = grown;
-				}
-				let consumed = 0;
-				for (; consumed < whole; consumed++) {
-					const seq = buf.readUInt32LE(consumed * rec);
-					// A vector for a chunk this reader has not loaded yet: it is read again on the next refresh.
-					if (seq >= this.offsets.length) break;
-					// A repeated record (a writer that was cut off and redid its batch): the first one stays.
-					if (this.rowOf.has(seq)) continue;
-					const base = this.rowSeq.length * dim;
-					for (let j = 0; j < dim; j++) this.data[base + j] = buf.readFloatLE(consumed * rec + 4 + j * 4);
-					this.rowOf.set(seq, this.rowSeq.length);
-					this.rowSeq.push(seq);
-				}
-				this.vecOff += consumed * rec;
-				if (consumed < whole) break;
-				if (Date.now() - sliceStart > YIELD_AFTER_MS) {
-					await tick();
-					sliceStart = Date.now();
-				}
-			}
-		} finally {
-			fs.closeSync(fd);
-		}
-	}
-
-	/** Chunks that have no vector yet: those with conversation text first, each group newest first. */
-	pending(limit = Infinity): number[] {
-		const out: number[] = [];
-		for (let seq = 0; seq < this.offsets.length; seq++) if (!this.rowOf.has(seq) && this.idList[seq]) out.push(seq);
-		out.sort((a, b) => this.toolOnly[a] - this.toolOnly[b] || this.tsMs[b] - this.tsMs[a] || b - a);
-		return out.length > limit ? out.slice(0, limit) : out;
+	get modelInfo(): VectorModel | undefined {
+		if (this.db) this.meta ??= vectorMeta(this.db);
+		return this.meta?.info;
 	}
 
 	readRecords(seqs: number[]): Map<number, ChunkRecord> {
 		const out = new Map<number, ChunkRecord>();
-		if (!seqs.length) return out;
-		const fd = fs.openSync(chunksFile(this.dir), "r");
-		try {
-			for (const seq of seqs) {
-				if (seq < 0 || seq >= this.offsets.length) continue;
-				const buf = Buffer.alloc(this.lengths[seq]);
-				fs.readSync(fd, buf, 0, buf.length, this.offsets[seq]);
-				try {
-					out.set(seq, JSON.parse(buf.toString("utf8")) as ChunkRecord);
-				} catch {}
-			}
-		} finally {
-			fs.closeSync(fd);
+		if (!this.db || !seqs.length) return out;
+		const get = this.db.prepare(`SELECT ${CHUNK_COLUMNS} FROM chunks WHERE seq = ?`);
+		for (const seq of seqs) {
+			const row = get.get(seq);
+			if (row) out.set(seq, row as unknown as ChunkRecord);
 		}
 		return out;
 	}
 
 	lexical(queryTokens: string[], k: number): Hit[] {
-		return this.bm25.search(queryTokens, k);
+		if (!this.db || !queryTokens.length || k <= 0) return [];
+		const match = [...new Set(queryTokens)].map((t) => `"${ftsToken(t)}"${isHexPrefix(t) ? "*" : ""}`).join(" OR ");
+		return this.db.prepare("SELECT rowid AS doc, -bm25(chunks_fts) AS score FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY score DESC, doc LIMIT ?")
+			.all(match, k) as unknown as Hit[];
 	}
 
-	/** The `k` chunks whose vectors are closest to `query` (a unit vector of the store's dimension), best first. */
-	semantic(query: Float32Array, k: number): Hit[] {
-		const dim = this.dim;
-		if (!dim || query.length !== dim || !this.rowSeq.length) return [];
-		let norm = 0;
-		for (let j = 0; j < dim; j++) norm += query[j] * query[j];
-		const scale = norm > 0 ? 1 / Math.sqrt(norm) : 1;
-		const q = new Float32Array(dim);
-		for (let j = 0; j < dim; j++) q[j] = query[j] * scale;
+	/** The closest `k` vectors, ranked by cosine similarity. */
+	async semantic(query: Float32Array, k: number): Promise<Hit[]> {
+		const dim = this.modelInfo?.dim;
+		if (!this.db || !dim || query.length !== dim || k <= 0) return [];
+		const count = this.vectorCount;
+		if (!count) return [];
+		const matrix = await this.store.matrix(this.db, this.meta!, dim, count);
+		const scale = normalization(query);
+		const q = query.map((v) => v * scale);
 		const top: Hit[] = [];
 		let floor = -Infinity;
-		const data = this.data;
-		for (let row = 0; row < this.rowSeq.length; row++) {
-			let dot = 0;
-			const base = row * dim;
-			for (let j = 0; j < dim; j++) dot += q[j] * data[base + j];
-			if (top.length < k || dot > floor) {
-				top.push({ doc: this.rowSeq[row], score: dot });
-				top.sort((a, b) => b.score - a.score || a.doc - b.doc);
-				if (top.length > k) top.pop();
-				floor = top.length === k ? top[top.length - 1].score : -Infinity;
+		let remaining = count;
+		let since = Date.now();
+		for (const { rows, seqs } of matrix.blocks) {
+			const take = Math.min(seqs.length, remaining);
+			for (let row = 0; row < take; row++) {
+				let dot = 0;
+				const base = row * dim;
+				for (let j = 0; j < dim; j++) dot += q[j] * rows[base + j];
+				const doc = seqs[row];
+				if (top.length < k || dot > floor || (dot === floor && doc < top[k - 1].doc)) {
+					top.push({ doc, score: dot });
+					top.sort((a, b) => b.score - a.score || a.doc - b.doc);
+					if (top.length > k) top.pop();
+					floor = top.length === k ? top[k - 1].score : -Infinity;
+				}
+			}
+			remaining -= seqs.length;
+			if (remaining <= 0) break;
+			if (Date.now() - since >= YIELD_AFTER_MS) {
+				await tick();
+				since = Date.now();
 			}
 		}
 		return top;
 	}
+
+	close(): void {
+		if (this.closed) return;
+		this.closed = true;
+		try {
+			if (this.db) endRead(this.db);
+		} finally {
+			this.db = undefined;
+			this.store.readerClosed();
+		}
+	}
+}
+
+/** Shared by searches, never by writers. The disk snapshot is per search; only vectors are cached. */
+export class Store {
+	readonly dir: string;
+	private cached: Matrix | undefined;
+	private idle: ReturnType<typeof setTimeout> | undefined;
+	private readers = 0;
+	private loading = Promise.resolve();
+
+	constructor(dir: string) {
+		this.dir = dir;
+	}
+
+	read(): StoreReader {
+		const file = databaseFile(this.dir);
+		let db: DatabaseSync | undefined;
+		if (fs.existsSync(file)) {
+			db = connect(file, true);
+			let begun = false;
+			let version: number;
+			try {
+				db.exec("BEGIN");
+				begun = true;
+				version = schemaVersion(db);
+			} catch (err) {
+				if (begun) endRead(db);
+				else db.close();
+				throw err;
+			}
+			// The file may already exist although its first writer has not yet committed the schema.
+			if (version !== STORE_VERSION) {
+				endRead(db);
+				db = undefined;
+			}
+		}
+		clearTimeout(this.idle);
+		this.idle = undefined;
+		this.readers++;
+		return new StoreReader(this, db);
+	}
+
+	readerClosed(): void {
+		if (--this.readers > 0 || !this.cached) return;
+		this.idle = setTimeout(() => {
+			this.cached = undefined;
+			this.idle = undefined;
+		}, SEARCH_IDLE_MS);
+		this.idle.unref?.();
+	}
+
+	matrix(db: DatabaseSync, meta: VectorMeta, dim: number, count: number): Promise<Matrix> {
+		const next = this.loading.then(() => this.loadMatrix(db, meta, dim, count));
+		this.loading = next.then(() => {}, () => {});
+		return next;
+	}
+
+	private async loadMatrix(db: DatabaseSync, meta: VectorMeta, dim: number, count: number): Promise<Matrix> {
+		const cached = this.cached;
+		const same = cached?.identity === meta.identity && cached.epoch === meta.epoch;
+		if (same && cached.count >= count) return cached;
+		const matrix: Matrix = {
+			identity: meta.identity,
+			epoch: meta.epoch,
+			lastRow: same ? cached.lastRow : 0,
+			count: same ? cached.count : 0,
+			blocks: same ? [...cached.blocks] : [],
+		};
+		const select = db.prepare("SELECT row, seq, vector FROM vectors WHERE row > ? ORDER BY row LIMIT ?");
+		const blockRows = Math.max(1, Math.floor(VECTOR_BLOCK_BYTES / (dim * 4)));
+		let since = Date.now();
+		while (matrix.count < count) {
+			const n = Math.min(count - matrix.count, blockRows);
+			const rows = new Float32Array(n * dim);
+			const seqs = new Float64Array(n);
+			let i = 0;
+			for (const row of select.iterate(matrix.lastRow, n)) {
+				const bytes = row.vector as Uint8Array;
+				if (LITTLE_ENDIAN && bytes.byteOffset % 4 === 0) {
+					rows.set(new Float32Array(bytes.buffer, bytes.byteOffset, dim), i * dim);
+				} else {
+					const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+					for (let j = 0; j < dim; j++) rows[i * dim + j] = view.getFloat32(j * 4, true);
+				}
+				matrix.lastRow = row.row as number;
+				seqs[i++] = row.seq as number;
+			}
+			if (i !== n) throw new Error("Session-search vector count changed within a read snapshot");
+			matrix.count += n;
+			matrix.blocks.push({ rows, seqs });
+			if (Date.now() - since >= YIELD_AFTER_MS) {
+				await tick();
+				since = Date.now();
+			}
+		}
+		this.cached = matrix;
+		return matrix;
+	}
 }
 
 const stores = new Map<string, Store>();
-/** One reader per directory in this process, so every search shares what was already loaded. */
 export function storeFor(dir: string): Store {
-	let s = stores.get(dir);
-	if (!s) stores.set(dir, (s = new Store(dir)));
-	return s;
+	let store = stores.get(dir);
+	if (!store) stores.set(dir, (store = new Store(dir)));
+	return store;
 }

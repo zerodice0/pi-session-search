@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import extension from "../index.ts";
 import { EMBEDDING_MISSING, type EmbeddingApi } from "../embedding-link.ts";
-import { storeDir } from "../store.ts";
+import { type StoreReader, storeDir, storeFor } from "../store.ts";
 import { eventsFor, fakeApi } from "./fake-embedding-api.ts";
 import { assistant, header, tempRoot, user, writeSession } from "./helpers.ts";
 
@@ -47,6 +47,15 @@ const until = async (ok: () => boolean) => {
 	for (let i = 0; i < 100 && !ok(); i++) await new Promise((r) => setTimeout(r, 30));
 };
 
+const indexed = (count: (r: StoreReader) => number) => {
+	const r = storeFor(storeDir()).read();
+	try {
+		return count(r) > 0;
+	} finally {
+		r.close();
+	}
+};
+
 test("registers session_search with a query and an optional limit", () => {
 	const { tools } = load();
 	expect(tools.map((t) => t.name)).toEqual(["session_search"]);
@@ -60,7 +69,7 @@ test("a session indexes in the background and the tool then finds the conversati
 	const { tools, fire } = load();
 	await fire("session_start");
 	try {
-		await until(() => fs.existsSync(path.join(storeDir(), "chunks.jsonl")) && fs.statSync(path.join(storeDir(), "chunks.jsonl")).size > 0);
+		await until(() => indexed((r) => r.chunkCount));
 		const r = await tools[0].execute("id", { query: "lighthouse" });
 		expect(r.content[0].text).toContain("a.jsonl");
 		expect(r.content[0].text).toContain("a-u");
@@ -77,8 +86,7 @@ test("with the provider on the event bus, the background makes vectors and the t
 	const { tools, fire } = load(provider);
 	await fire("session_start");
 	try {
-		const vectors = path.join(storeDir(), "vectors.bin");
-		await until(() => fs.existsSync(vectors) && fs.statSync(vectors).size > 0);
+		await until(() => indexed((r) => r.vectorCount));
 		const r = await tools[0].execute("id", { query: "lighthouse" });
 		expect(r.details.mode).toBe("hybrid");
 		expect(r.content[0].text.split("\n")[0]).toContain("의미 검색 + 단어 검색 (test/embed-1)");

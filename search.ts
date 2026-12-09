@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { EMBEDDING_MISSING, type EmbeddingApi } from "./embedding-link.ts";
 import { type EmbeddingSource, resolveEmbedding } from "./indexer.ts";
 import { isIdentifierLike, tokenize } from "./lexical.ts";
-import { type ChunkRecord, type Store, storeDir, storeFor } from "./store.ts";
+import { type ChunkRecord, type StoreReader, storeDir, storeFor } from "./store.ts";
 
 export const DEFAULT_LIMIT = 5;
 export const MAX_LIMIT = 20;
@@ -108,77 +108,79 @@ function whyNoEmbedding(api: EmbeddingApi): string {
 	return `임베딩 서버를 쓸 수 없음: ${api.statusLine()}`;
 }
 
-const header = (mode: string, store: Store, shown: number, extra = "") => `검색 방식: ${mode} · 조각 ${store.chunkCount}개 중 ${shown}개 표시${extra}`;
+const header = (mode: string, store: StoreReader, shown: number, extra = "") => `검색 방식: ${mode} · 조각 ${store.chunkCount}개 중 ${shown}개 표시${extra}`;
 
 export async function searchSessions(
 	q: { query: string; limit?: unknown },
-	opts: { dir?: string; child?: boolean; embedding?: EmbeddingSource } = {},
+	opts: { dir?: string; embedding?: EmbeddingSource } = {},
 ): Promise<SearchAnswer> {
 	const query = (q.query ?? "").trim();
 	const limit = searchLimit(q.limit);
 	if (!query) return { text: "검색어가 비어 있습니다.", returned: 0, mode: "lexical", reason: "검색어 없음" };
-	const store = storeFor(opts.dir ?? storeDir());
-
-	// The query embedding and the loading of new chunks run side by side. The query is sent even without a
-	// server address: the provider may ask for one on the first search.
+	// Start the query vector request before running FTS. The request goes to the provider even
+	// without a server address: the provider may ask for one on the first search.
 	const api = resolveEmbedding(opts.embedding);
 	const embedding = api ? api.embedQueries([query], { deadlineMs: api.settings().timeoutMs }).catch(() => undefined) : Promise.resolve(undefined);
-	await store.refresh();
-	const embedded = await embedding;
+	const store = storeFor(opts.dir ?? storeDir()).read();
+	try {
+		const tokens = tokenize(query);
+		const lexical = store.lexical(tokens, CANDIDATES);
+		const embedded = await embedding;
 
-	if (!store.chunkCount) {
-		return { text: "아직 색인된 세션이 없습니다. 백그라운드 색인이 끝나면 검색됩니다.", returned: 0, mode: "lexical", reason: "색인이 비어 있음" };
+		if (!store.chunkCount) {
+			return { text: "아직 색인된 세션이 없습니다. 백그라운드 색인이 끝나면 검색됩니다.", returned: 0, mode: "lexical", reason: "색인이 비어 있음" };
+		}
+
+		let reason = api ? (embedded ? undefined : whyNoEmbedding(api)) : EMBEDDING_MISSING;
+		let semantic: { doc: number; score: number }[] = [];
+		if (!reason && embedded) {
+			const have = store.modelInfo;
+			if (!have || !store.vectorCount) reason = "문서 벡터가 아직 없음 (백그라운드에서 만드는 중)";
+			else if (have.model !== embedded.info.model || have.dim !== embedded.info.dim || have.docFormat !== embedded.info.docFormat) reason = "저장된 벡터가 지금 서버의 모델과 다름";
+			else semantic = await store.semantic(embedded.vectors[0], CANDIDATES);
+		}
+
+		const exact = tokens.some(isIdentifierLike);
+		const ranked = fuse(lexical, semantic, reason ? 1 : exact ? EXACT_WORD_WEIGHT : 1);
+		const records = store.readRecords(ranked.map((r) => r.seq));
+
+		// One result per turn: the pieces of a long turn are the same conversation.
+		const picked: { r: Ranked; rec: ChunkRecord }[] = [];
+		const turns = new Set<string>();
+		for (const r of ranked) {
+			const rec = records.get(r.seq);
+			if (!rec) continue;
+			const key = `${rec.file}\0${rec.entry}`;
+			if (turns.has(key)) continue;
+			turns.add(key);
+			picked.push({ r, rec });
+			if (picked.length >= limit) break;
+		}
+
+		const mode = reason ? "단어 검색" : `의미 검색 + 단어 검색 (${embedded!.info.model})`;
+		const coverage = !reason && store.vectorCount < store.chunkCount ? ` · 의미 벡터 ${store.vectorCount}/${store.chunkCount}개` : "";
+		const head = reason ? `${header(mode, store, picked.length)}\n(이유: ${reason})` : `${header(mode, store, picked.length, coverage)}`;
+		if (!picked.length) return { text: `${head}\n\n일치하는 항목이 없습니다.`, returned: 0, mode: reason ? "lexical" : "hybrid", reason };
+
+		const terms = [...new Set([...tokens, ...query.toLowerCase().split(/[\s,;()"'`]+/)])];
+		const blocks = picked.map(({ r, rec }, i) => {
+			const via = [r.semanticRank ? `의미 #${r.semanticRank}` : "", r.lexicalRank ? `단어 #${r.lexicalRank}` : ""].filter(Boolean).join(" · ");
+			const what = rec.kind === "turn" ? "사용자 질문과 응답" : rec.kind === "compaction" ? "압축 요약" : "분기 요약";
+			const sub = path.basename(rec.file) === "session.jsonl" ? " · 하위 에이전트 실행" : "";
+			const lines = [
+				`[${i + 1}] ${when(rec.ts)} · ${rec.cwd || "cwd 미상"}`,
+				`세션 파일: ${rec.file}`,
+				`항목 id: ${rec.entry} (${what}${rec.parts > 1 ? `, 조각 ${rec.part + 1}/${rec.parts}` : ""}${sub})`,
+				`점수: ${r.score.toFixed(4)}${via ? ` (${via})` : ""}`,
+			];
+			if (rec.head) lines.push(`질문: ${rec.head}`);
+			lines.push(`일치한 부분:\n${snippet(rec.text, terms)}`);
+			return lines.join("\n");
+		});
+		let text = `${head}\n\n${blocks.join("\n\n")}`;
+		if (text.length > MAX_OUTPUT_CHARS) text = `${text.slice(0, MAX_OUTPUT_CHARS)}\n…(출력이 잘렸습니다)`;
+		return { text, returned: picked.length, mode: reason ? "lexical" : "hybrid", reason };
+	} finally {
+		store.close();
 	}
-
-	let reason = api ? (embedded ? undefined : whyNoEmbedding(api)) : EMBEDDING_MISSING;
-	let semantic: { doc: number; score: number }[] = [];
-	if (!reason && embedded) {
-		const have = store.modelInfo;
-		if (!have || !store.vectorCount) reason = "문서 벡터가 아직 없음 (백그라운드에서 만드는 중)";
-		else if (have.model !== embedded.info.model || have.dim !== embedded.info.dim || have.docFormat !== embedded.info.docFormat) reason = "저장된 벡터가 지금 서버의 모델과 다름";
-		else semantic = store.semantic(embedded.vectors[0], CANDIDATES);
-	}
-
-	const tokens = tokenize(query);
-	const exact = tokens.some(isIdentifierLike);
-	const lexical = store.lexical(tokens, CANDIDATES);
-	const ranked = fuse(lexical, semantic, reason ? 1 : exact ? EXACT_WORD_WEIGHT : 1);
-	const records = store.readRecords(ranked.map((r) => r.seq));
-
-	// One result per turn: the pieces of a long turn are the same conversation.
-	const picked: { r: Ranked; rec: ChunkRecord }[] = [];
-	const turns = new Set<string>();
-	for (const r of ranked) {
-		const rec = records.get(r.seq);
-		if (!rec) continue;
-		const key = `${rec.file}\0${rec.entry}`;
-		if (turns.has(key)) continue;
-		turns.add(key);
-		picked.push({ r, rec });
-		if (picked.length >= limit) break;
-	}
-
-	const mode = reason ? "단어 검색" : `의미 검색 + 단어 검색 (${embedded!.info.model})`;
-	const coverage = !reason && store.vectorCount < store.chunkCount ? ` · 의미 벡터 ${store.vectorCount}/${store.chunkCount}개` : "";
-	const head = reason ? `${header(mode, store, picked.length)}\n(이유: ${reason})` : `${header(mode, store, picked.length, coverage)}`;
-	if (!picked.length) return { text: `${head}\n\n일치하는 항목이 없습니다.`, returned: 0, mode: reason ? "lexical" : "hybrid", reason };
-
-	const terms = [...new Set([...tokens, ...query.toLowerCase().split(/[\s,;()"'`]+/)])];
-	const blocks = picked.map(({ r, rec }, i) => {
-		const via = [r.semanticRank ? `의미 #${r.semanticRank}` : "", r.lexicalRank ? `단어 #${r.lexicalRank}` : ""].filter(Boolean).join(" · ");
-		const what = rec.kind === "turn" ? "사용자 질문과 응답" : rec.kind === "compaction" ? "압축 요약" : "분기 요약";
-		const sub = path.basename(rec.file) === "session.jsonl" ? " · 하위 에이전트 실행" : "";
-		const lines = [
-			`[${i + 1}] ${when(rec.ts)} · ${rec.cwd || "cwd 미상"}`,
-			`세션 파일: ${rec.file}`,
-			`항목 id: ${rec.entry} (${what}${rec.parts > 1 ? `, 조각 ${rec.part + 1}/${rec.parts}` : ""}${sub})`,
-			`점수: ${r.score.toFixed(4)}${via ? ` (${via})` : ""}`,
-		];
-		if (rec.head) lines.push(`질문: ${rec.head}`);
-		lines.push(`일치한 부분:\n${snippet(rec.text, terms)}`);
-		return lines.join("\n");
-	});
-	let text = `${head}\n\n${blocks.join("\n\n")}`;
-	if (text.length > MAX_OUTPUT_CHARS) text = `${text.slice(0, MAX_OUTPUT_CHARS)}\n…(출력이 잘렸습니다)`;
-	return { text, returned: picked.length, mode: reason ? "lexical" : "hybrid", reason };
 }

@@ -3,9 +3,9 @@ import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { EMBEDDING_MISSING, type EmbeddingApi } from "../embedding-link.ts";
-import { embedPending, indexSessions } from "../indexer.ts";
+import { runPass } from "../indexer.ts";
 import { fuse, searchLimit, searchSessions, snippet } from "../search.ts";
-import { openForWrite, storeDir, storeFor } from "../store.ts";
+import { storeDir } from "../store.ts";
 import { fakeApi } from "./fake-embedding-api.ts";
 import { assistant, branchSummary, header, tempRoot, toolResult, user, writeSession } from "./helpers.ts";
 
@@ -31,13 +31,8 @@ beforeEach(() => {
 const conv = (id: string, q: string, a: string, cwd = "/work/demo") => [header(cwd, id), user(`${id}-u`, null, q), assistant(`${id}-a`, `${id}-u`, [{ text: a }])];
 
 async function build(embedding?: EmbeddingApi) {
-	const dir = storeDir();
-	openForWrite(dir);
-	const store = storeFor(dir);
-	await store.refresh();
-	await indexSessions(store, path.join(agent, "sessions"), { duty: 1 });
-	if (embedding) await embedPending(store, { duty: 1, embedding });
-	return store;
+	const result = await runPass(storeDir(), path.join(agent, "sessions"), { duty: 1, embedding });
+	expect(result.error).toBeUndefined();
 }
 
 function seed() {

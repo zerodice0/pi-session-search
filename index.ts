@@ -48,8 +48,13 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_id, p) {
 			background?.kick();
-			const r = await searchSessions(p, { child, embedding });
-			return { content: [{ type: "text", text: r.text }], details: { mode: r.mode, returned: r.returned, reason: r.reason } };
+			try {
+				const r = await searchSessions(p, { embedding });
+				return { content: [{ type: "text", text: r.text }], details: { mode: r.mode, returned: r.returned, reason: r.reason } };
+			} catch {
+				const reason = "세션 색인을 읽을 수 없음";
+				return { content: [{ type: "text", text: "세션 색인을 읽을 수 없습니다." }], details: { mode: "lexical" as const, returned: 0, reason } };
+			}
 		},
 	});
 }

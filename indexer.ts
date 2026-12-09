@@ -10,18 +10,7 @@ import * as readline from "node:readline";
 import type { EmbeddingApi } from "./embedding-link.ts";
 import { type LockFile, tryLockFile } from "./lockfile.ts";
 import { SessionParser } from "./extract.ts";
-import {
-	type ChunkRecord,
-	appendChunks,
-	appendVectors,
-	openForWrite,
-	readState,
-	Store,
-	storeFor,
-	useVectorModel,
-	writeState,
-	writerLockFile,
-} from "./store.ts";
+import { type ChunkRecord, openForWrite, type StoreWriter, writerLockFile } from "./store.ts";
 
 /** Documents per embedding request. Small, so a query from another session waits for at most one of them. */
 export const EMBED_BATCH = 2;
@@ -29,7 +18,8 @@ const EMBED_TIMEOUT_MS = 30_000;
 /** A session file written to more recently than this is left for a later pass: its last turn may still grow. */
 export const SETTLE_MS = 2 * 60 * 1000;
 const PAUSE_BETWEEN_EMBEDS_MS = 40;
-const STATE_SAVE_EVERY = 25;
+/** Look up a bounded page of ids at a time, but read only the current batch's text. */
+const PENDING_PAGE = 400;
 /** A writer lock whose pid cannot be read is left alone this long: its creator may not have written the pid yet. */
 const LOCK_PID_GRACE_MS = 5000;
 /** A writer lock that has not been touched for this long is taken over. */
@@ -126,26 +116,17 @@ export interface IndexResult {
 	added: number;
 }
 
-/** Append the chunks of new and changed session files. Call with the writer lock held and `store` refreshed. */
-export async function indexSessions(store: Store, sessionsDir: string, opts: PassOptions = {}): Promise<IndexResult> {
-	const dir = store.dir;
+/** Save chunks of new and changed session files. Call with the writer lock held. */
+export async function indexSessions(store: StoreWriter, sessionsDir: string, opts: PassOptions = {}): Promise<IndexResult> {
 	const now = opts.now ?? Date.now;
 	const settle = opts.settleMs ?? SETTLE_MS;
 	const throttle = new Throttle(opts.duty ?? 0.3);
-	const state = readState(dir);
-	const seen = new Set(store.ids());
 	const all = listSessionFiles(sessionsDir).sort((a, b) => b.mtimeMs - a.mtimeMs);
 	const result: IndexResult = { files: all.length, parsed: 0, deferred: 0, added: 0 };
 	// Files that disappeared stay indexed: their chunks are still worth finding.
-	let sinceSave = 0;
-	const save = () => {
-		writeState(dir, state);
-		sinceSave = 0;
-	};
 	for (const f of all) {
 		if (opts.stop?.()) break;
-		const done = state.files[f.file];
-		if (done && done.size === f.size && done.mtimeMs === f.mtimeMs) continue;
+		if (store.indexed(f.file, f.size, f.mtimeMs)) continue;
 		if (now() - f.mtimeMs < settle) {
 			result.deferred++;
 			continue;
@@ -162,22 +143,12 @@ export async function indexSessions(store: Store, sessionsDir: string, opts: Pas
 			continue; // unreadable now; tried again next pass
 		}
 		const parsed = parser.finish();
-		const records: ChunkRecord[] = [];
-		for (const c of parsed.chunks) {
-			if (seen.has(c.id)) continue;
-			seen.add(c.id);
-			records.push({ id: c.id, file: f.file, entry: c.entry, ts: c.ts, cwd: parsed.cwd ?? "", kind: c.kind, part: c.part, parts: c.parts, head: c.head, text: c.text });
-		}
-		appendChunks(dir, records);
+		const records: ChunkRecord[] = parsed.chunks.map((c) => ({ ...c, file: f.file, cwd: parsed.cwd ?? "" }));
+		result.added += store.saveSession(f.file, f.size, f.mtimeMs, records);
 		result.parsed++;
-		result.added += records.length;
-		state.files[f.file] = { size: f.size, mtimeMs: f.mtimeMs };
 		opts.touch?.();
-		if (++sinceSave >= STATE_SAVE_EVERY) save();
 		await throttle.pause();
 	}
-	save();
-	await store.refresh();
 	return result;
 }
 
@@ -185,53 +156,53 @@ export interface EmbedResultSummary {
 	embedded: number;
 	/** Why embedding ended before the backlog did; undefined when it ran to the end or to the time budget. */
 	stopped?: string;
-	/** Chunks without a vector remain. */
+	/** Chunks eligible for embedding but without a vector remain. */
 	more: boolean;
 }
 
 const oneLine = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
 
 /** Embed chunks that have no vector, newest first, for at most `budgetMs`. Call with the writer lock held. */
-export async function embedPending(store: Store, opts: PassOptions & { budgetMs?: number } = {}): Promise<EmbedResultSummary> {
-	const dir = store.dir;
+export async function embedPending(store: StoreWriter, opts: PassOptions & { budgetMs?: number } = {}): Promise<EmbedResultSummary> {
 	const deadline = Date.now() + (opts.budgetMs ?? 60_000);
 	const throttle = new Throttle(opts.duty ?? 0.3);
 	let embedded = 0;
 	for (;;) {
-		await store.refresh();
-		const todo = store.pending(400);
-		if (!todo.length) return { embedded, more: false };
-		let restart = false;
-		for (let i = 0; i < todo.length && !restart; i += EMBED_BATCH) {
+		let todo = store.pending(PENDING_PAGE);
+		if (!todo.length) {
+			// A query may already have found a model change even when there are no new chunks.
+			const have = store.modelInfo;
+			const status = have && resolveEmbedding(opts.embedding)?.status();
+			const info = status?.state === "ok" ? status.info : undefined;
+			if (have && info && (have.model !== info.model || have.dim !== info.dim || have.docFormat !== info.docFormat)) {
+				store.saveVectors(info, []);
+				todo = store.pending(PENDING_PAGE);
+			}
+			if (!todo.length) return { embedded, more: false };
+		}
+		let reset = false;
+		for (let i = 0; i < todo.length; i += EMBED_BATCH) {
 			if (opts.stop?.()) return { embedded, stopped: "stopped", more: true };
 			if (Date.now() > deadline) return { embedded, more: true };
-			const seqs = todo.slice(i, i + EMBED_BATCH);
-			const recs = store.readRecords(seqs);
-			const usable = seqs.filter((s) => recs.has(s));
-			if (!usable.length) continue;
-			const docs = usable.map((s) => {
-				const r = recs.get(s)!;
-				return { title: oneLine(r.head || (r.kind === "turn" ? r.text : "요약"), 80), text: r.text };
-			});
 			const api = resolveEmbedding(opts.embedding);
 			if (!api) return { embedded, stopped: "embedding extension not found", more: true };
+			const seqs = todo.slice(i, i + EMBED_BATCH);
+			const docs = seqs.map((seq) => {
+				const r = store.readRecord(seq);
+				return { title: oneLine(r.head || (r.kind === "turn" ? r.text : "요약"), 80), text: r.text };
+			});
 			const r = await api.embedDocuments(docs, { timeoutMs: EMBED_TIMEOUT_MS, batch: EMBED_BATCH }).catch(() => undefined);
-			if (!r || r.vectors.length !== docs.length) return { embedded, stopped: "embedding server unavailable", more: true };
-			const before = store.meta;
-			const meta = useVectorModel(dir, r.info);
-			if (before && (before.model !== meta.model || before.vecEpoch !== meta.vecEpoch) && store.vectorCount) restart = true;
-			const dim = meta.dim!;
-			appendVectors(dir, dim, usable.flatMap((seq, k) => (r.vectors[k].length === dim ? [{ seq, vector: r.vectors[k] }] : [])));
-			embedded += usable.length;
+			if (!r || r.vectors.length !== docs.length || r.vectors.some((v) => v.length !== r.info.dim)) {
+				return { embedded, stopped: "embedding server unavailable", more: true };
+			}
+			const saved = store.saveVectors(r.info, seqs.map((seq, j) => ({ seq, vector: r.vectors[j] })));
+			embedded += saved.added;
 			opts.touch?.();
-			if (restart) break;
 			await sleep(PAUSE_BETWEEN_EMBEDS_MS);
 			await throttle.maybePause(500);
+			if ((reset = saved.reset)) break;
 		}
-		if (!restart && todo.length < 400) {
-			await store.refresh();
-			return { embedded, more: store.pending(1).length > 0 };
-		}
+		if (!reset && todo.length < PENDING_PAGE) return { embedded, more: false };
 	}
 }
 
@@ -268,10 +239,9 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 	const lock = tryWriterLock(dir);
 	if (!lock) return { locked: false };
 	const summary: PassSummary = { locked: true };
+	let store: StoreWriter | undefined;
 	try {
-		openForWrite(dir);
-		const store = storeFor(dir);
-		await store.refresh();
+		store = openForWrite(dir);
 		const touch = () => {
 			lock.touch();
 			opts.touch?.();
@@ -284,10 +254,20 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 			summary.embed = { ...emb, embedded: (summary.embed?.embedded ?? 0) + emb.embedded };
 			if (emb.stopped || !emb.more) break;
 		}
-	} catch (e: any) {
-		summary.error = String(e?.message ?? e);
+	} catch (e) {
+		summary.error = e instanceof Error ? e.message : String(e);
 	} finally {
-		lock.release();
+		try {
+			store?.close();
+		} catch (e) {
+			summary.error ??= e instanceof Error ? e.message : String(e);
+		} finally {
+			try {
+				lock.release();
+			} catch (e) {
+				summary.error ??= e instanceof Error ? e.message : String(e);
+			}
+		}
 	}
 	return summary;
 }
