@@ -7,7 +7,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { embedDocuments, type LockFile, tryLockFile } from "./embedding.ts";
+import { embedDocuments } from "./embedding.ts";
+import { type LockFile, tryLockFile } from "./lockfile.ts";
 import { SessionParser } from "./extract.ts";
 import {
 	type ChunkRecord,
