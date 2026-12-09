@@ -53,16 +53,28 @@ export function queueSessionRoot(dir: string, agentDir: string, sessionDir: stri
 }
 
 /** Called by the lock holder. A request is removed only after its directory is durable in SQLite. */
+function removeQuietly(file: string): void {
+	try {
+		fs.rmSync(file, { force: true });
+	} catch {}
+}
+
 export function importSessionRoots(dir: string, remember: (roots: string[]) => void): void {
 	const pending = inbox(dir);
 	const entries: { file: string; root: string }[] = [];
 	for (const entry of dirents(pending)) {
 		if (!entry.isFile() || !/^[a-f0-9]{64}\.root$/.test(entry.name)) continue;
 		const file = path.join(pending, entry.name);
-		const root = fs.readFileSync(file, "utf8");
-		if (path.isAbsolute(root) && requestName(root) === entry.name) entries.push({ file, root });
+		let root: string | undefined;
+		try {
+			root = fs.readFileSync(file, "utf8");
+		} catch {
+			// An unreadable request (for example owned by another user) must not stop indexing.
+		}
+		if (root !== undefined && path.isAbsolute(root) && requestName(root) === entry.name) entries.push({ file, root });
+		else removeQuietly(file);
 	}
 	if (!entries.length) return;
 	remember(entries.map(({ root }) => root));
-	for (const { file } of entries) fs.rmSync(file, { force: true });
+	for (const { file } of entries) removeQuietly(file);
 }

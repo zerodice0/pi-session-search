@@ -169,6 +169,32 @@ test("custom roots reported under a held lock are remembered by later writers", 
 	for (const q of ["customone", "customtwo", "customlater"]) expect((await tools[0].execute("id", { query: q })).details.returned).toBe(1);
 });
 
+test("an unreadable or mismatched root request is dropped without stopping the pass", async () => {
+	seed();
+	const custom = path.join(path.dirname(agent), "custom-ok");
+	writeAt(path.join(custom, "ok.jsonl"), session("customok"));
+	const lock = tryWriterLock(storeDir());
+	try {
+		const { fire } = load();
+		await fire("session_start", withSessionDir(custom));
+		await fire("session_shutdown");
+	} finally {
+		lock?.release();
+	}
+	const pending = path.join(storeDir(), "session-roots.pending");
+	const unreadable = path.join(pending, `${"a".repeat(64)}.root`);
+	const mismatched = path.join(pending, `${"b".repeat(64)}.root`);
+	fs.writeFileSync(unreadable, "/somewhere/else");
+	fs.chmodSync(unreadable, 0o000);
+	fs.writeFileSync(mismatched, "/not/the/hash/of/this/path");
+	const r = await runPass(storeDir(), path.join(agent, "sessions"), { duty: 1 });
+	expect(r.error).toBeUndefined();
+	expect(r.index?.added).toBe(2);
+	expect(fs.readdirSync(pending)).toEqual([]);
+	const { tools } = load();
+	expect((await tools[0].execute("id", { query: "customok" })).details.returned).toBe(1);
+});
+
 test("a subagent child neither indexes nor registers a custom root", async () => {
 	process.env.PI_SUBAGENT_CHILD = "1";
 	seed();
