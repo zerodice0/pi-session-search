@@ -17,6 +17,7 @@ interface RuntimeIdentity {
 	node?: string;
 	bun?: string;
 	standalone?: boolean;
+	typeStripping?: boolean;
 	release: string;
 }
 
@@ -29,6 +30,7 @@ export function workerLaunch(runtime: RuntimeIdentity = {
 	node: process.versions.node,
 	bun: process.versions.bun,
 	standalone: !process.versions.bun && process.getBuiltinModule("node:sea")?.isSea(),
+	typeStripping: process.features.typescript !== false,
 	release: process.release.name,
 }): WorkerLaunch | undefined {
 	const name = win32.basename(runtime.executable).toLowerCase();
@@ -38,9 +40,9 @@ export function workerLaunch(runtime: RuntimeIdentity = {
 		// Even a compiled executable named bun must enter Bun's CLI rather than its embedded app.
 		return { executable: runtime.executable, asBun: true };
 	}
-	if (runtime.release !== "node" || !/^node(?:js)?(?:\.exe)?$/.test(name)) return;
+	if (runtime.typeStripping === false || runtime.release !== "node" || !/^node(?:js)?(?:\.exe)?$/.test(name)) return;
 	const [major, minor] = (runtime.node ?? "").split(".").map(Number);
-	if (major > 22 || (major === 22 && minor >= 19)) return { executable: runtime.executable };
+	if (major >= 24 || (major === 23 && minor >= 6) || (major === 22 && minor >= 19)) return { executable: runtime.executable };
 }
 
 export function indexInChild(launch: WorkerLaunch, args: {

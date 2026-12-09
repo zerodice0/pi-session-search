@@ -330,6 +330,8 @@ test("only known TypeScript runtimes can launch a worker", () => {
 	const bun = { ...node, executable: "/bin/bun", bun: "1.4.3" };
 	expect(workerLaunch(node)).toEqual({ executable: node.executable });
 	expect(workerLaunch({ ...node, node: "22.18.0" })).toBeUndefined();
+	expect(workerLaunch({ ...node, node: "23.5.0" })).toBeUndefined();
+	expect(workerLaunch({ ...node, typeStripping: false })).toBeUndefined();
 	expect(workerLaunch({ ...node, standalone: true })).toBeUndefined();
 	expect(workerLaunch({ ...node, executable: "/bin/unknown" })).toBeUndefined();
 	expect(workerLaunch(bun)).toEqual({ executable: bun.executable, asBun: true });
