@@ -294,6 +294,23 @@ test("cancelling a pass waits for its worker and releases the lock", async () =>
 	expect(fs.existsSync(writerLockFile(dir))).toBe(false);
 });
 
+test("a version-three index can add metrics without invalidating existing readers", async () => {
+	writeSession(agent, "project", "a.jsonl", simple("a", "synthetic question", "synthetic reply"));
+	expect((await runPass(dir, sessions, { duty: 1 })).index?.added).toBe(1);
+	const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+	const db = new DatabaseSync(databaseFile(dir));
+	try {
+		db.exec("DROP TABLE index_passes");
+		expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(3);
+		expect(readPasses(dir)).toEqual([]);
+		writeSession(agent, "project", "b.jsonl", simple("b", "a different question", "a different reply"));
+		expect((await runPass(dir, sessions, { duty: 1 })).index?.added).toBe(1);
+		expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(3);
+		expect(read((r) => r.chunkCount)).toBe(2);
+		expect(readPasses(dir)).toHaveLength(1);
+	} finally { db.close(); }
+});
+
 test("pass history keeps only the most recent 500 rows", () => {
 	const store = opened();
 	for (let i = 0; i < 507; i++) {

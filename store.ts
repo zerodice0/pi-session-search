@@ -9,7 +9,7 @@ import { type Hit, isHexPrefix, tokenize } from "./lexical.ts";
 import type { PassMetrics } from "./pass-metrics.ts";
 import { importSessionRoots } from "./session-roots.ts";
 
-const STORE_VERSION = 4;
+const STORE_VERSION = 3;
 const RETAIN_PASSES = 500;
 const PASS_SCHEMA = `CREATE TABLE IF NOT EXISTS index_passes (
 	id INTEGER PRIMARY KEY,
@@ -185,11 +185,11 @@ export function openForWrite(dir: string): StoreWriter {
 				db.exec(SCHEMA);
 				db.prepare("INSERT INTO metadata(singleton, identity) VALUES (1, ?)").run(randomUUID());
 			});
-		} else if (version >= 1 && version < STORE_VERSION) {
+		} else if (version === 1 || version === 2) {
 			transaction(db, () => {
 				// Reparse version-one files once to recover dialogue continuations without a speaker prefix.
 				if (version === 1) db.exec("DELETE FROM files");
-				if (version <= 2) db.exec(SESSION_ROOTS_SCHEMA);
+				db.exec(SESSION_ROOTS_SCHEMA);
 				db.exec(`${PASS_SCHEMA}; PRAGMA user_version = ${STORE_VERSION}`);
 			});
 		} else if (version !== STORE_VERSION) {
@@ -347,6 +347,8 @@ export class StoreWriter {
 
 	recordPass(m: PassMetrics): void {
 		transaction(this.db, () => {
+			// The table is additive: keep existing v3 readers working during a rolling extension reload.
+			this.db.exec(PASS_SCHEMA);
 			this.db.prepare(`INSERT INTO index_passes (
 				started_at_ms, duration_ms, files_processed, chunks_added, vectors_added, end_reason,
 				max_loop_delay_ms, rss_start_bytes, rss_end_bytes, rss_peak_bytes,
