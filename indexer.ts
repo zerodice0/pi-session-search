@@ -11,7 +11,7 @@ import type { EmbeddingApi } from "./embedding-link.ts";
 import { indexInChild, type WorkerReport, workerLaunch } from "./index-client.ts";
 import { measureProcess } from "./pass-metrics.ts";
 import { SessionParser } from "./extract.ts";
-import { ARTIFACTS_DIR, hasSessionRootRequests, teamSessionRoots } from "./session-roots.ts";
+import { ARTIFACTS_DIR, type FileState, sessionRootRequests, teamSessionRoots } from "./session-roots.ts";
 import { openForWrite, type StoreWriter, withIndexState } from "./store.ts";
 import { tryWriterLock } from "./writer-lock.ts";
 export { tryWriterLock } from "./writer-lock.ts";
@@ -26,11 +26,7 @@ const PAUSE_BETWEEN_EMBEDS_MS = 40;
 const PENDING_PAGE = 400;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-export interface SessionFile {
-	file: string;
-	size: number;
-	mtimeMs: number;
-}
+export type SessionFile = FileState;
 
 /**
  * Every session file under `sessionsDir`: the sessions of each project folder and, deeper, the sessions
@@ -133,7 +129,7 @@ export async function indexSessions(store: StoreWriter, sessionsDir: string, opt
 	// Files that disappeared stay indexed: their chunks are still worth finding.
 	for (const f of all) {
 		if (opts.stop?.()) break;
-		if (store.indexed(f.file, f.size, f.mtimeMs)) continue;
+		if (store.indexed(f.file, f.size, f.mtimeMs) || store.failed("session", f)) continue;
 		if (now() - f.mtimeMs < settle) {
 			result.deferred++;
 			continue;
@@ -151,7 +147,8 @@ export async function indexSessions(store: StoreWriter, sessionsDir: string, opt
 				}
 			}
 		} catch {
-			continue; // unreadable now; tried again next pass
+			store.markFailed("session", f);
+			continue;
 		} finally { input.destroy(); }
 		const parsed = parser.finish();
 		const records = parsed.chunks.map((c) => ({ ...c, file: f.file, cwd: parsed.cwd ?? "" }));
@@ -267,12 +264,13 @@ export async function runPass(dir: string, sessionsDir: string, opts: PassOption
 		const builtIn = new Set(roots);
 		const now = (opts.now ?? Date.now)();
 		const api = opts.skipEmbedding ? undefined : resolveEmbedding(opts.embedding);
-		const needsIndex = !opts.skipIndex && (hasSessionRootRequests(dir) || withIndexState(dir, (state) => {
+		const needsIndex = !opts.skipIndex && withIndexState(dir, (state) => {
+			for (const request of sessionRootRequests(dir)) if (!state?.failed("root", request)) return true;
 			for (const root of new Set([...roots, ...(state?.roots ?? [])])) {
-				if (listSessionFiles(root, builtIn.has(root)).some((f) => now - f.mtimeMs >= (opts.settleMs ?? SETTLE_MS) && !state?.indexed(f.file, f.size, f.mtimeMs))) return true;
+				if (listSessionFiles(root, builtIn.has(root)).some((f) => now - f.mtimeMs >= (opts.settleMs ?? SETTLE_MS) && !state?.indexed(f.file, f.size, f.mtimeMs) && !state?.failed("session", f))) return true;
 			}
 			return false;
-		}));
+		});
 		const launch = needsIndex ? workerLaunch() : undefined;
 		if (launch) {
 			const controller = opts.stop ? new AbortController() : undefined;

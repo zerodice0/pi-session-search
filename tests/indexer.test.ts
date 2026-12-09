@@ -4,8 +4,9 @@ import { test, expect, beforeAll, afterAll, beforeEach, afterEach, spyOn } from 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { EMBED_BATCH, embedPending, indexSessions, listSessionFiles, runPass, tryWriterLock } from "../indexer.ts";
-import { databaseFile, openForWrite, readPasses, Store, storeFor, StoreWriter, writerLockFile } from "../store.ts";
+import { databaseFile, openForWrite, readPasses, Store, storeFor, StoreWriter, withIndexState, writerLockFile } from "../store.ts";
 import { workerLaunch } from "../index-client.ts";
+import { queueSessionRoot } from "../session-roots.ts";
 import { tryChildLock } from "../writer-lock.ts";
 import { storeDir } from "../agent-dir.ts";
 import { fakeApi } from "./fake-embedding-api.ts";
@@ -348,4 +349,47 @@ test("an application executable indexes locally without trying to spawn a worker
 		expect(pass.child).toBeUndefined();
 		expect(readPasses(dir)[0].child_rss_peak_bytes).toBeNull();
 	} finally { Object.defineProperty(process, "execPath", descriptor); }
+});
+
+const lacksPosixPermissions = process.platform === "win32" || process.getuid?.() === 0;
+
+test.skipIf(lacksPosixPermissions)("a chmod 000 session does not trigger another worker until its fingerprint changes", async () => {
+	writeSession(agent, "project", "ok.jsonl", simple("ok", "find the accessible file", "accessible answer"));
+	const bad = writeSession(agent, "project", "bad.jsonl", simple("bad", "find the other file", "other answer"));
+	fs.chmodSync(bad, 0o000);
+	try {
+		const first = await runPass(dir, sessions, { duty: 1 });
+		expect(first.child?.done).toBe(true);
+		expect(first.index?.parsed).toBe(1);
+		expect(first.error).toBeUndefined();
+		const again = await runPass(dir, sessions, { duty: 1 });
+		expect(again.child).toBeUndefined();
+		expect(readPasses(dir)).toHaveLength(1);
+	} finally { fs.chmodSync(bad, 0o600); }
+	fs.utimesSync(bad, 42, 42);
+	expect((await runPass(dir, sessions, { duty: 1 })).index?.parsed).toBe(1);
+	expect(read((r) => r.chunkCount)).toBe(2);
+});
+
+test.skipIf(lacksPosixPermissions)("root requests that cannot be unlinked do not keep starting workers", async () => {
+	const root = path.join(path.dirname(agent), "custom");
+	fs.mkdirSync(root);
+	const inbox = path.join(dir, "session-roots.pending");
+	queueSessionRoot(dir, agent, root);
+	const [name] = fs.readdirSync(inbox);
+	const valid = path.join(inbox, name);
+	const unreadable = path.join(inbox, `${"a".repeat(64)}.root`);
+	fs.writeFileSync(unreadable, "discard this request", { mode: 0o000 });
+	fs.chmodSync(inbox, 0o555);
+	try {
+		expect((await runPass(dir, sessions, { duty: 1 })).child?.done).toBe(true);
+		expect(fs.readdirSync(inbox)).toHaveLength(2);
+		expect((await runPass(dir, sessions, { duty: 1 })).child).toBeUndefined();
+		expect(readPasses(dir)).toHaveLength(1);
+		expect(withIndexState(dir, (state) => state?.roots)).toEqual([root]);
+	} finally { fs.chmodSync(inbox, 0o700); }
+	fs.utimesSync(valid, 42, 42);
+	fs.utimesSync(unreadable, 42, 42);
+	expect((await runPass(dir, sessions, { duty: 1 })).child?.done).toBe(true);
+	expect(fs.readdirSync(inbox)).toEqual([]);
 });

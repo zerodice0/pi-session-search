@@ -33,7 +33,19 @@ export function teamSessionRoots(agentDir: string): string[] {
 
 const inbox = (dir: string) => path.join(dir, "session-roots.pending");
 const isRequest = (entry: fs.Dirent) => entry.isFile() && /^[a-f0-9]{64}\.root$/.test(entry.name);
-export const hasSessionRootRequests = (dir: string) => dirents(inbox(dir)).some(isRequest);
+export interface FileState { file: string; size: number; mtimeMs: number }
+
+export function* sessionRootRequests(dir: string): Generator<FileState> {
+	const pending = inbox(dir);
+	for (const entry of dirents(pending)) {
+		if (!isRequest(entry)) continue;
+		const file = path.join(pending, entry.name);
+		try {
+			const { size, mtimeMs } = fs.statSync(file);
+			yield { file, size, mtimeMs };
+		} catch {} // A concurrent removal or inaccessible entry is not actionable.
+	}
+}
 const requestName = (root: string) => `${createHash("sha256").update(root).digest("hex")}.root`;
 
 /** Queue a directory even if another process holds the writer lock or this session exits at once. */
@@ -54,29 +66,28 @@ export function queueSessionRoot(dir: string, agentDir: string, sessionDir: stri
 	}
 }
 
-/** Called by the lock holder. A request is removed only after its directory is durable in SQLite. */
-function removeQuietly(file: string): void {
-	try {
-		fs.rmSync(file, { force: true });
-	} catch {}
-}
-
-export function importSessionRoots(dir: string, remember: (roots: string[]) => void): void {
-	const pending = inbox(dir);
-	const entries: { file: string; root: string }[] = [];
-	for (const entry of dirents(pending)) {
-		if (!isRequest(entry)) continue;
-		const file = path.join(pending, entry.name);
+/** Called by the lock holder. A valid request is removed only after its directory is durable. */
+export function importSessionRoots(dir: string, requests: {
+	remember(roots: string[]): void;
+	failed(file: FileState): boolean;
+	markFailed(file: FileState): void;
+	clearFailed(file: FileState): void;
+}): void {
+	const entries: { state: FileState; root: string }[] = [];
+	const remove = (state: FileState) => {
+		try { fs.rmSync(state.file, { force: true }); }
+		catch { requests.markFailed(state); return; }
+		requests.clearFailed(state);
+	};
+	for (const state of sessionRootRequests(dir)) {
+		if (requests.failed(state)) continue;
 		let root: string | undefined;
-		try {
-			root = fs.readFileSync(file, "utf8");
-		} catch {
-			// An unreadable request (for example owned by another user) must not stop indexing.
-		}
-		if (root !== undefined && path.isAbsolute(root) && requestName(root) === entry.name) entries.push({ file, root });
-		else removeQuietly(file);
+		try { root = fs.readFileSync(state.file, "utf8"); }
+		catch {} // One unreadable request must not stop indexing.
+		if (root !== undefined && path.isAbsolute(root) && requestName(root) === path.basename(state.file)) entries.push({ state, root });
+		else remove(state);
 	}
 	if (!entries.length) return;
-	remember(entries.map(({ root }) => root));
-	for (const { file } of entries) removeQuietly(file);
+	requests.remember(entries.map(({ root }) => root));
+	for (const { state } of entries) remove(state);
 }

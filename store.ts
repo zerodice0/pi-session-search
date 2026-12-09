@@ -7,7 +7,7 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { ParsedChunk } from "./extract.ts";
 import { type Hit, isHexPrefix, tokenize } from "./lexical.ts";
 import type { PassMetrics } from "./pass-metrics.ts";
-import { importSessionRoots } from "./session-roots.ts";
+import { type FileState, importSessionRoots } from "./session-roots.ts";
 
 const STORE_VERSION = 3;
 const RETAIN_PASSES = 500;
@@ -30,6 +30,12 @@ const PASS_SCHEMA = `CREATE TABLE IF NOT EXISTS index_passes (
 	db_bytes INTEGER NOT NULL
 )`;
 const SESSION_ROOTS_SCHEMA = "CREATE TABLE session_roots (dir TEXT PRIMARY KEY) WITHOUT ROWID";
+const FAILURE_SCHEMA = `CREATE TABLE IF NOT EXISTS index_failures (
+	kind TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL, mtime_ms REAL NOT NULL,
+	PRIMARY KEY (kind, file)
+) WITHOUT ROWID`;
+type FailureKind = "session" | "root";
+const MATCH_FAILURE = "SELECT 1 FROM index_failures WHERE kind = ? AND file = ? AND size = ? AND mtime_ms = ?";
 const BUSY_TIMEOUT_MS = 5000;
 export const SEARCH_IDLE_MS = 10 * 60 * 1000;
 const VECTOR_BLOCK_BYTES = 4 * 1024 * 1024;
@@ -74,6 +80,7 @@ const SCHEMA = `
 	CREATE TABLE files (file TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms REAL NOT NULL) WITHOUT ROWID;
 	${SESSION_ROOTS_SCHEMA};
 	${PASS_SCHEMA};
+	${FAILURE_SCHEMA};
 	CREATE TABLE chunks (
 		seq INTEGER PRIMARY KEY,
 		id TEXT NOT NULL UNIQUE,
@@ -206,6 +213,7 @@ export function openForWrite(dir: string): StoreWriter {
 export function withIndexState<T>(dir: string, check: (state?: {
 	roots: string[];
 	indexed(file: string, size: number, mtimeMs: number): boolean;
+	failed(kind: FailureKind, state: FileState): boolean;
 	hasPendingVectors(): boolean;
 	modelInfo(): VectorModel | undefined;
 }) => T): T {
@@ -217,7 +225,9 @@ export function withIndexState<T>(dir: string, check: (state?: {
 		if (version === 0 || version === 1) return check();
 		if (version > STORE_VERSION) throw new Error(`Unsupported session-search SQLite schema version: ${version}`);
 		const fileState = db.prepare("SELECT 1 FROM files WHERE file = ? AND size = ? AND mtime_ms = ?");
+		const failures = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'index_failures'").get() ? db.prepare(MATCH_FAILURE) : undefined;
 		return check({
+			failed: (kind, { file, size, mtimeMs }) => !!failures?.get(kind, file, size, mtimeMs),
 			roots: version >= 3 ? db.prepare("SELECT dir FROM session_roots").all().map((row) => row.dir as string) : [],
 			indexed: (file, size, mtimeMs) => !!fileState.get(file, size, mtimeMs),
 			hasPendingVectors: () => !!db.prepare(`SELECT 1 FROM chunks WHERE embeddable = 1
@@ -233,6 +243,9 @@ export class StoreWriter {
 	private db: DatabaseSync;
 	private dir: string;
 	private fileState: StatementSync;
+	private matchFailure: StatementSync;
+	private putFailure: StatementSync;
+	private deleteFailure: StatementSync;
 	private putFileState: StatementSync;
 	private putChunk: StatementSync;
 	private markEmbeddable: StatementSync;
@@ -245,6 +258,11 @@ export class StoreWriter {
 	constructor(db: DatabaseSync, dir: string) {
 		this.db = db;
 		this.dir = dir;
+		db.exec(FAILURE_SCHEMA);
+		this.matchFailure = db.prepare(MATCH_FAILURE);
+		this.putFailure = db.prepare(`INSERT INTO index_failures VALUES (?, ?, ?, ?)
+			ON CONFLICT(kind, file) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms`);
+		this.deleteFailure = db.prepare("DELETE FROM index_failures WHERE kind = ? AND file = ?");
 		this.fileState = db.prepare("SELECT 1 FROM files WHERE file = ? AND size = ? AND mtime_ms = ?");
 		this.putFileState = db.prepare(`INSERT INTO files VALUES (?, ?, ?) ON CONFLICT(file) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms`);
 		this.putChunk = db.prepare(`INSERT INTO chunks (${CHUNK_COLUMNS}, time_ms, embeddable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING seq`);
@@ -267,12 +285,25 @@ export class StoreWriter {
 		return !!this.fileState.get(file, size, mtimeMs);
 	}
 
+	failed(kind: FailureKind, { file, size, mtimeMs }: FileState): boolean {
+		return !!this.matchFailure.get(kind, file, size, mtimeMs);
+	}
+
+	markFailed(kind: FailureKind, { file, size, mtimeMs }: FileState): void {
+		this.putFailure.run(kind, file, size, mtimeMs);
+	}
+
 	additionalSessionRoots(): string[] {
-		importSessionRoots(this.dir, (roots) => {
-			const put = this.db.prepare("INSERT OR IGNORE INTO session_roots (dir) VALUES (?)");
-			transaction(this.db, () => {
-				for (const dir of roots) put.run(dir);
-			});
+		importSessionRoots(this.dir, {
+			failed: (state) => this.failed("root", state),
+			markFailed: (state) => this.markFailed("root", state),
+			clearFailed: ({ file }) => { this.deleteFailure.run("root", file); },
+			remember: (roots) => {
+				const put = this.db.prepare("INSERT OR IGNORE INTO session_roots (dir) VALUES (?)");
+				transaction(this.db, () => {
+					for (const dir of roots) put.run(dir);
+				});
+			},
 		});
 		return this.db.prepare("SELECT dir FROM session_roots ORDER BY dir").all().map((row) => row.dir as string);
 	}
@@ -303,7 +334,10 @@ export class StoreWriter {
 					}
 					if (performance.now() >= until) break;
 				}
-				if (i === records.length) this.putFileState.run(file, size, mtimeMs);
+				if (i === records.length) {
+					this.putFileState.run(file, size, mtimeMs);
+					this.deleteFailure.run("session", file);
+				}
 			});
 			if (i === records.length) return { added, complete: true };
 			await (opts.pause ?? tick)();
