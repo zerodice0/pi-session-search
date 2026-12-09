@@ -42,7 +42,7 @@ type FailureKind = "session" | "root";
 export const FAILURE_RETRY_MS = 60 * 60 * 1000;
 const MATCH_FAILURE = "SELECT 1 FROM index_failures WHERE kind = ? AND file = ? AND size = ? AND mtime_ms = ? AND failed_at_ms > ?";
 const BUSY_TIMEOUT_MS = 5000;
-export const SEARCH_IDLE_MS = 10 * 60 * 1000;
+export const SEARCH_IDLE_MS = 2 * 60 * 1000;
 const VECTOR_BLOCK_BYTES = 4 * 1024 * 1024;
 const YIELD_AFTER_MS = 20;
 const LITTLE_ENDIAN = endianness() === "LE";
@@ -420,9 +420,12 @@ export class StoreWriter {
 }
 
 interface VectorBlock {
-	rows: Float32Array;
-	seqs: Float64Array;
+	rows: Float32Array<ArrayBuffer>;
+	seqs: Float64Array<ArrayBuffer>;
 }
+
+const vectorBlockRows = (dim: number) => Math.max(1, Math.floor(VECTOR_BLOCK_BYTES / (dim * Float32Array.BYTES_PER_ELEMENT)));
+const releasableBuffer = (bytes: number) => new ArrayBuffer(bytes, { maxByteLength: bytes });
 
 interface Matrix {
 	identity: string;
@@ -499,12 +502,16 @@ export class StoreReader {
 		let floor = -Infinity;
 		let remaining = count;
 		let since = Date.now();
+		// A fixed buffer keeps the dot-product loop fast. Copy and scan each block before yielding,
+		// so another reader can reuse the scratch buffer between blocks.
+		const scratch = this.store.scratchFor(Math.min(count, vectorBlockRows(dim)) * dim);
 		for (const { rows, seqs } of matrix.blocks) {
 			const take = Math.min(seqs.length, remaining);
+			scratch.set(take === seqs.length ? rows : rows.subarray(0, take * dim));
 			for (let row = 0; row < take; row++) {
 				let dot = 0;
 				const base = row * dim;
-				for (let j = 0; j < dim; j++) dot += q[j] * rows[base + j];
+				for (let j = 0; j < dim; j++) dot += q[j] * scratch[base + j];
 				const doc = seqs[row];
 				if (top.length < k || dot > floor || (dot === floor && doc < top[k - 1].doc)) {
 					top.push({ doc, score: dot });
@@ -539,6 +546,7 @@ export class StoreReader {
 export class Store {
 	readonly dir: string;
 	private cached: Matrix | undefined;
+	private scratch: Float32Array | undefined;
 	private idle: ReturnType<typeof setTimeout> | undefined;
 	private readers = 0;
 	private loading = Promise.resolve();
@@ -576,12 +584,24 @@ export class Store {
 	}
 
 	readerClosed(): void {
-		if (--this.readers > 0 || !this.cached) return;
+		const cached = this.cached;
+		if (--this.readers > 0 || !cached) return;
 		this.idle = setTimeout(() => {
+			// No reader still holds these blocks. Shrink their buffers without waiting for GC.
+			for (const { rows, seqs } of cached.blocks) {
+				rows.buffer.resize(0);
+				seqs.buffer.resize(0);
+			}
 			this.cached = undefined;
+			this.scratch = undefined;
 			this.idle = undefined;
 		}, SEARCH_IDLE_MS);
 		this.idle.unref?.();
+	}
+
+	scratchFor(size: number): Float32Array {
+		if (!this.scratch || this.scratch.length < size) this.scratch = new Float32Array(size);
+		return this.scratch;
 	}
 
 	matrix(db: DatabaseSync, meta: VectorMeta, dim: number, count: number, onVectorLoad?: (ms: number) => void): Promise<Matrix> {
@@ -603,12 +623,12 @@ export class Store {
 			blocks: same ? [...cached.blocks] : [],
 		};
 		const select = db.prepare("SELECT row, seq, vector FROM vectors WHERE row > ? ORDER BY row LIMIT ?");
-		const blockRows = Math.max(1, Math.floor(VECTOR_BLOCK_BYTES / (dim * 4)));
+		const blockRows = vectorBlockRows(dim);
 		let since = Date.now();
 		while (matrix.count < count) {
 			const n = Math.min(count - matrix.count, blockRows);
-			const rows = new Float32Array(n * dim);
-			const seqs = new Float64Array(n);
+			const rows = new Float32Array(releasableBuffer(n * dim * Float32Array.BYTES_PER_ELEMENT), 0, n * dim);
+			const seqs = new Float64Array(releasableBuffer(n * Float64Array.BYTES_PER_ELEMENT), 0, n);
 			let i = 0;
 			for (const row of select.iterate(matrix.lastRow, n)) {
 				const bytes = row.vector as Uint8Array;

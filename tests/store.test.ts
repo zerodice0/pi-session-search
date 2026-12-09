@@ -271,12 +271,33 @@ test("a cached matrix adds new vectors even when their chunk ids precede cached 
 	}
 });
 
-test("only semantic search loads vectors; a word search postpones their eviction for ten minutes", async () => {
+test("an older snapshot can scan the prefix of a larger cached block", async () => {
+	const db = await seed([record("older", "사용자: first"), record("newer", "사용자: second")]);
+	const [newer, older] = db.pending(2);
+	const store = new Store(dir);
+	const x = new Float32Array([1, 0]);
+	db.saveVectors(model, [{ seq: newer, vector: new Float32Array([0, 1]) }]);
+	const old = store.read();
+	try {
+		db.saveVectors(model, [{ seq: older, vector: x }]);
+		const fresh = store.read();
+		try {
+			expect((await fresh.semantic(x, 2)).map((h) => h.doc)).toEqual([older, newer]);
+		} finally {
+			fresh.close();
+		}
+		expect((await old.semantic(x, 2)).map((h) => h.doc)).toEqual([newer]);
+	} finally {
+		old.close();
+	}
+});
+
+test("only semantic search loads vectors; any search postpones releasing them until idle", async () => {
 	const db = await seed([record("one", "사용자: lexical vector")]);
 	const [seq] = db.pending(1);
 	db.saveVectors(model, [{ seq, vector: new Float32Array([1, 0]) }]);
 	const store = new Store(dir);
-	const cached = () => Reflect.get(store, "cached");
+	const cached = () => Reflect.get(store, "cached") as { blocks: { rows: Float32Array; seqs: Float64Array }[] } | undefined;
 	const lex = () => {
 		const r = store.read();
 		try {
@@ -306,11 +327,22 @@ test("only semantic search loads vectors; a word search postpones their eviction
 		}
 		expect(timer).toHaveBeenCalledTimes(1);
 		const first = expire;
+		const [{ rows, seqs }] = cached()!.blocks;
 		lex();
 		expect(timer).toHaveBeenCalledTimes(2);
 		expect(expire).not.toBe(first);
+		expect(rows.buffer.byteLength).toBeGreaterThan(0);
 		expire!();
 		expect(cached()).toBeUndefined();
+		expect(rows.buffer.byteLength).toBe(0);
+		expect(seqs.buffer.byteLength).toBe(0);
+		const next = store.read();
+		try {
+			expect(await next.semantic(new Float32Array([1, 0]), 1)).toEqual([{ doc: seq, score: 1 }]);
+		} finally {
+			next.close();
+		}
+		expire!();
 	} finally {
 		timer.mockRestore();
 		clearTimeout(pending);
